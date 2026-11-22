@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <string>
+#include <cwchar>
 
 #include <dwmapi.h>
 
@@ -103,15 +105,6 @@ namespace
 
 		Hue /= 6.f;
 	}
-
-	const wchar_t* TabMenuLabels[] =
-	{
-		L"Rename",
-		L"Float panel",
-		L"New panel",
-		L"Close",
-		L"Close others"
-	};
 
 	rect IntersectRect(rect Left, rect Right)
 	{
@@ -215,6 +208,56 @@ namespace
 			return L"none";
 		}
 	}
+
+	std::wstring ReadShellClipboard()
+	{
+		std::wstring Text;
+
+		if (!OpenClipboard(GetActiveWindow()))
+			return Text;
+
+		if (HANDLE Data = GetClipboardData(CF_UNICODETEXT))
+		{
+			if (const wchar_t* Source = static_cast<const wchar_t*>(GlobalLock(Data)))
+			{
+				for (const wchar_t* Cursor = Source; *Cursor; Cursor++)
+					Text.push_back(*Cursor == L'\t' ? L' ' : *Cursor);
+
+				GlobalUnlock(Data);
+			}
+		}
+
+		CloseClipboard();
+		Text.erase(std::remove_if(Text.begin(), Text.end(), [](wchar_t Character) { return Character < 32; }), Text.end());
+		return Text;
+	}
+
+	void WriteShellClipboard(const std::wstring& Text)
+	{
+		if (!OpenClipboard(GetActiveWindow()))
+			return;
+
+		EmptyClipboard();
+		const size_t Bytes = (Text.size() + 1) * sizeof(wchar_t);
+
+		if (HGLOBAL Memory = GlobalAlloc(GMEM_MOVEABLE, Bytes))
+		{
+			if (void* Target = GlobalLock(Memory))
+			{
+				std::memcpy(Target, Text.c_str(), Bytes);
+				GlobalUnlock(Memory);
+
+				if (!SetClipboardData(CF_UNICODETEXT, Memory))
+					GlobalFree(Memory);
+			}
+			else
+			{
+				GlobalFree(Memory);
+			}
+		}
+
+		CloseClipboard();
+	}
 }
 
 
@@ -243,6 +286,114 @@ const UiTheme& UiShell::CurrentTheme() const
 	return Theme;
 }
 
+void UiShell::SetTheme(int Index)
+{
+	const std::vector<UiTheme>& Themes = UiThemes();
+	if (Index < 0 || Index >= static_cast<int>(Themes.size()))
+		return;
+
+	ThemeIndex = Index;
+	ThemeBase = Themes[static_cast<size_t>(Index)];
+	Theme = ThemeBase;
+	ApplyGlass();
+}
+
+void UiShell::InitializeExternal(HWND InWindow, float InScale, bool InWindowed)
+{
+	Window = InWindow;
+	Overlay = true;
+	OverlayWindowed = InWindowed;
+	OverlayScale = InScale > 0.f ? InScale : 0.f;
+
+	// The host's renderer is already created in external mode; multisampling would rebuild the
+	// game's swap-chain targets, which the overlay does not own.
+
+	const std::vector<UiTheme>& Themes = UiThemes();
+	if (InWindowed)
+	{
+		// The overlay ships with its own palette instead of the windowed shell's themes; find its
+		// entry in the gallery so the settings card highlights the active style.
+		ThemeIndex = 0;
+		for (size_t Index = 0; Index < Themes.size(); Index++)
+		{
+			if (std::wstring(Themes[Index].Name) == L"Fixpack")
+			{
+				ThemeIndex = static_cast<int>(Index);
+				break;
+			}
+		}
+		ThemeBase = UiFixpackTheme();
+		Theme = ThemeBase;
+		// One floating group: no "+" affordances, no app bar, no new-panel actions.
+		PanelCreation = false;
+	}
+	else if (!Themes.empty())
+	{
+		ThemeIndex = 0;
+		ThemeBase = Themes[0];
+		Theme = ThemeBase;
+	}
+
+	// Drawn over live game output: near-opaque panels, dim veil so the game stays readable behind.
+	GlassMode = true;
+	GlassTint = 0.80f;
+	SurfaceOpacity = 0.80f;
+	ApplyGlass();
+}
+
+void UiShell::SetExternalSize(float Width, float Height)
+{
+	ExternalSize = vec2(std::max(Width, 1.f), std::max(Height, 1.f));
+}
+
+void UiShell::SetOverlayCloseHandler(std::function<void()> Handler)
+{
+	OverlayClose = std::move(Handler);
+}
+
+void UiShell::SetDefaultTabRules(const UiTabRules& Rules)
+{
+	DefaultTabRules = Rules;
+}
+
+void UiShell::SetPanelTabRules(const std::wstring& PanelTitle, const UiTabRules& Rules)
+{
+	const int Panel = FindPanelByTitle(PanelTitle);
+	if (Panel < 0 || Panel >= static_cast<int>(Workspace.Panels.size()))
+		return;
+
+	const int Group = Workspace.Panels[Panel].Group;
+	if (Group >= 0)
+		GroupTabRules[Group] = Rules;
+}
+
+bool UiShell::IsReady() const
+{
+	return Ready;
+}
+
+int UiShell::FindPanelByTitle(const std::wstring& PanelTitle) const
+{
+	for (size_t Index = 0; Index < Workspace.Panels.size(); Index++)
+	{
+		if (Workspace.Panels[Index].Open && Workspace.Panels[Index].Title == PanelTitle)
+			return static_cast<int>(Index);
+	}
+
+	return -1;
+}
+
+UiTabRules UiShell::RulesForGroup(int Group) const
+{
+	const auto Found = GroupTabRules.find(Group);
+	return Found != GroupTabRules.end() ? Found->second : DefaultTabRules;
+}
+
+vec2 UiShell::ClientArea() const
+{
+	return ClientSize;
+}
+
 void UiShell::SetStartupLayout(std::vector<UiPanelInit> Panels)
 {
 	StartupPanels = std::move(Panels);
@@ -262,6 +413,32 @@ void UiShell::SetDefaultPanelBuild(std::function<void(PanelContent&)> Build)
 void UiShell::SetPanelCreationEnabled(bool Enabled)
 {
 	PanelCreation = Enabled;
+}
+
+void UiShell::SetSearchEnabled(bool Enabled)
+{
+	SearchEnabled = Enabled;
+
+	if (!Enabled)
+	{
+		SearchFocused = false;
+		SearchCaret = 0;
+		SearchAnchor = -1;
+		SearchDragging = false;
+		SearchQuery.clear();
+		SearchResults.clear();
+		SearchIndexBuilt = false;
+	}
+}
+
+void UiShell::SetStatusText(std::wstring Text)
+{
+	StatusText = std::move(Text);
+}
+
+void UiShell::SetFooterHint(std::wstring Text)
+{
+	FooterHint = std::move(Text);
 }
 
 void UiShell::SetAppBarAction(UiIcon Icon, std::wstring Label, std::function<void()> OnClick)
@@ -351,9 +528,9 @@ void UiShell::EnsureStartup()
 		}
 		else
 		{
-			if (Workspace.Root < 0)
-				Workspace.EnsureGroup(WorkspaceRect);
-
+			// A panel that joins an existing group must not create the root dock group first;
+			// otherwise a layout made only of floating groups leaves an empty full-screen group
+			// behind (visible as a bare full-screen panel with a header strip).
 			if (Definition.RelativeTo >= 0 && Definition.RelativeTo < static_cast<int>(Created.size()))
 			{
 				const int RelativePanel = Created[Definition.RelativeTo];
@@ -363,10 +540,26 @@ void UiShell::EnsureStartup()
 			}
 
 			if (TargetGroup < 0)
-				TargetGroup = Workspace.DefaultGroup();
+			{
+				if (OverlayWindowed)
+				{
+					const float Width = std::min(720.f * Scale, WorkspaceRect.width() * 0.8f);
+					const float Height = std::min(460.f * Scale, WorkspaceRect.height() * 0.8f);
+					const float Left = std::round((WorkspaceRect.left + WorkspaceRect.right - Width) * 0.5f);
+					const float Top = std::round((WorkspaceRect.top + WorkspaceRect.bottom - Height) * 0.5f);
+					TargetGroup = Workspace.CreateFloatingGroup(rect(Left, Top, Left + Width, Top + Height));
+				}
+				else
+				{
+					if (Workspace.Root < 0)
+						Workspace.EnsureGroup(WorkspaceRect);
+
+					TargetGroup = Workspace.DefaultGroup();
+				}
+			}
 		}
 
-		const int Panel = CreatePanelWithContent(Definition.Title, TargetGroup, Definition.Activate, Definition.Build, Definition.Closable);
+		const int Panel = CreatePanelWithContent(Definition.Title, TargetGroup, Definition.Activate, Definition.Build);
 		Created.push_back(Panel);
 
 		if (!Definition.Floating && Index > 0 && Definition.Zone != DockZone::Center && Panel >= 0 && TargetGroup >= 0)
@@ -389,15 +582,12 @@ void UiShell::EnsureStartup()
 	Ready = true;
 }
 
-int UiShell::CreatePanelWithContent(const std::wstring& Title, int Group, bool Activate, const std::function<void(PanelContent&)>& Build, bool Closable)
+int UiShell::CreatePanelWithContent(const std::wstring& Title, int Group, bool Activate, const std::function<void(PanelContent&)>& Build)
 {
 	const int Panel = Workspace.CreatePanel(Title, Group, Activate);
 
 	if (Panel >= 0)
-	{
-		Workspace.Panels[Panel].Closable = Closable;
 		EnsurePanelContent(Panel, Build);
-	}
 
 	return Panel;
 }
@@ -465,7 +655,560 @@ rect UiShell::GroupContentBounds(int Group) const
 
 	const GroupItem& Item = Workspace.Groups[Group];
 	const float Top = Item.Header.height() > 1.f ? Item.Header.bottom : Item.Bounds.top;
-	return rect(Item.Bounds.left, std::min(Top, Item.Bounds.bottom), Item.Bounds.right, Item.Bounds.bottom);
+	float Bottom = Item.Bounds.bottom;
+
+	// A standalone floating window carries the status strip; container panes leave the rows to
+	// their own content so a split does not stack duplicate footers.
+	if (OverlayWindowed && Item.Container < 0)
+		Bottom -= UiFooterHeight * Scale;
+
+	return rect(Item.Bounds.left, Top, Item.Bounds.right, std::max(Top, Bottom));
+}
+
+rect UiShell::SearchRect(int Group) const
+{
+	if (!OverlayWindowed || !SearchEnabled || Group < 0 || Group >= static_cast<int>(Workspace.Groups.size()) ||
+		!Workspace.Groups[Group].InUse)
+		return rect();
+
+	const GroupItem& Item = Workspace.Groups[Group];
+
+	if (Item.Container >= 0 || Item.Header.height() < 1.f || Item.Bounds.width() < 360.f * Scale)
+		return rect();
+
+	const rect Rects = OverlayRectsRect(Group);
+	if (Rects.width() <= 0.f)
+		return rect();
+
+	const float Height = UiSearchHeight * Scale;
+	const float Right = Rects.left - 8.f * Scale;
+	const float Left = Right - UiSearchWidth * Scale;
+
+	if (Left < Item.Header.left + 24.f * Scale)
+		return rect();
+
+	const float Top = std::round(Item.Header.center().y - Height * 0.5f);
+	return UiSnap(rect(Left, Top, Right, Top + Height));
+}
+
+bool UiShell::SearchPopupOpen() const
+{
+	return OverlayWindowed && SearchEnabled && SearchFocused && !SearchQuery.empty() && ActiveGroup >= 0;
+}
+
+rect UiShell::SearchPopupRect() const
+{
+	const rect Field = SearchRect(ActiveGroup);
+	if (Field.width() <= 0.f)
+		return rect();
+
+	const int Rows = std::clamp(static_cast<int>(SearchResults.size()), 0, 8);
+	const float RowHeight = 25.f * Scale;
+	const float Height = static_cast<float>(std::max(Rows, 1)) * RowHeight + 8.f * Scale;
+	const float Width = std::max(Field.width(), 320.f * Scale);
+	const float Left = Field.left;
+	const float Right = std::min(ClientSize.x - 8.f * Scale, Left + Width);
+
+	return rect(Left, Field.bottom + 4.f * Scale, Right, Field.bottom + 4.f * Scale + Height);
+}
+
+static bool ContainsWideNoCase(const std::wstring& Haystack, const std::wstring& Needle)
+{
+	if (Needle.empty())
+		return true;
+
+	const size_t Length = Needle.size();
+
+	for (size_t Index = 0; Index + Length <= Haystack.size(); Index++)
+	{
+		if (_wcsnicmp(Haystack.c_str() + Index, Needle.c_str(), Length) == 0)
+			return true;
+	}
+
+	return false;
+}
+
+void UiShell::BuildSearchIndex()
+{
+	SearchIndex.clear();
+	SearchIndexBuilt = true;
+
+	for (int Panel = 0; Panel < static_cast<int>(Workspace.Panels.size()); Panel++)
+	{
+		if (!Workspace.Panels[Panel].Open)
+			continue;
+
+		const std::wstring Title = Workspace.Panels[Panel].Title;
+		SearchHit TitleHit;
+		TitleHit.Panel = Panel;
+		TitleHit.Label = Title;
+		SearchIndex.push_back(TitleHit);
+
+		PanelContent* Content = ContentForPanel(Panel);
+		if (!Content)
+			continue;
+
+		for (int Index = 0; Index < Content->NodeCount(); Index++)
+		{
+			const UiNode& Item = Content->Node(Index);
+
+			if (!Item.Visible)
+				continue;
+
+			std::wstring Label = Item.SearchLabel;
+
+			if (Label.empty())
+			{
+				switch (Item.Kind)
+				{
+				case UiNodeKind::Button:
+				case UiNodeKind::Toggle:
+				case UiNodeKind::Checkbox:
+				case UiNodeKind::Radio:
+				case UiNodeKind::Slider:
+				case UiNodeKind::Dropdown:
+				case UiNodeKind::Collapsible:
+					Label = Item.Text;
+					break;
+				case UiNodeKind::Input:
+					Label = Item.Placeholder.empty() ? Item.Text : Item.Placeholder;
+					break;
+				case UiNodeKind::Text:
+					// Section headings and captions only; live readouts are values, not features.
+					if (Item.Style.FontSize <= 12.f)
+						Label = Item.Text;
+					break;
+				default:
+					break;
+				}
+			}
+
+			if (Label.empty() || Label.size() > 72)
+				continue;
+
+			if (Label.find_first_not_of(L"0123456789 .,:%/()+-x") == std::wstring::npos)
+				continue;
+
+			bool Duplicate = false;
+			for (const SearchHit& Existing : SearchIndex)
+			{
+				if (Existing.Panel == Panel && Existing.Label == Label)
+				{
+					Duplicate = true;
+					break;
+				}
+			}
+
+			if (Duplicate)
+				continue;
+
+			SearchHit Hit;
+			Hit.Panel = Panel;
+			Hit.Node = Index;
+			Hit.Label = std::move(Label);
+			SearchIndex.push_back(std::move(Hit));
+		}
+	}
+}
+
+void UiShell::RefreshSearch()
+{
+	SearchResults.clear();
+	SearchSelection = 0;
+
+	if (SearchQuery.empty())
+		return;
+
+	for (int Index = 0; Index < static_cast<int>(SearchIndex.size()); Index++)
+	{
+		if (ContainsWideNoCase(SearchIndex[static_cast<size_t>(Index)].Label, SearchQuery))
+			SearchResults.push_back(Index);
+	}
+}
+
+void UiShell::FocusSearch()
+{
+	if (!SearchEnabled || !OverlayWindowed)
+		return;
+
+	ClearContentFocus();
+	SearchFocused = true;
+	SearchQuery.clear();
+	SearchCaret = 0;
+	SearchAnchor = -1;
+	SearchResults.clear();
+	SearchSelection = 0;
+
+	if (!SearchIndexBuilt)
+		BuildSearchIndex();
+}
+
+void UiShell::BeginSearchEdit()
+{
+	if (!SearchEnabled || !OverlayWindowed)
+		return;
+
+	ClearContentFocus();
+	SearchFocused = true;
+	SearchCaret = std::clamp(SearchCaret, 0, static_cast<int>(SearchQuery.size()));
+	SearchAnchor = -1;
+
+	if (!SearchIndexBuilt)
+		BuildSearchIndex();
+}
+
+float UiShell::SearchTextOffset(int Group) const
+{
+	const rect Field = SearchRect(Group);
+	if (Field.width() <= 0.f)
+		return 0.f;
+
+	const float Size = 11.5f * Scale;
+	const float Visible = std::max(1.f, Field.width() - 28.f * Scale);
+	const int Caret = std::clamp(SearchCaret, 0, static_cast<int>(SearchQuery.size()));
+	const std::wstring Prefix = SearchQuery.substr(0, static_cast<size_t>(Caret));
+	return std::max(0.f, renderer::measure_text(Prefix.c_str(), Size).width() - Visible);
+}
+
+int UiShell::SearchCaretAt(int Group, vec2 Point) const
+{
+	const rect Field = SearchRect(Group);
+	if (Field.width() <= 0.f)
+		return 0;
+
+	const float Size = 11.5f * Scale;
+	const float Offset = (SearchFocused && ActiveGroup == Group) ? SearchTextOffset(Group) : 0.f;
+	const float LocalX = Point.x - (Field.left + 22.f * Scale) + Offset;
+	int Best = 0;
+	float BestDistance = 1e9f;
+	std::wstring Prefix;
+	Prefix.reserve(SearchQuery.size());
+
+	for (int Index = 0; Index <= static_cast<int>(SearchQuery.size()); Index++)
+	{
+		Prefix.assign(SearchQuery, 0, static_cast<size_t>(Index));
+		const float Distance = std::fabs(renderer::measure_text(Prefix.c_str(), Size).width() - LocalX);
+
+		if (Distance < BestDistance)
+		{
+			BestDistance = Distance;
+			Best = Index;
+		}
+	}
+
+	return Best;
+}
+
+std::wstring UiShell::SearchSelected() const
+{
+	const int Length = static_cast<int>(SearchQuery.size());
+	if (SearchAnchor < 0)
+		return std::wstring();
+
+	const int Start = std::clamp(std::min(SearchAnchor, SearchCaret), 0, Length);
+	const int End = std::clamp(std::max(SearchAnchor, SearchCaret), 0, Length);
+	return SearchQuery.substr(static_cast<size_t>(Start), static_cast<size_t>(End - Start));
+}
+
+void UiShell::SearchEraseSelection()
+{
+	if (SearchAnchor < 0)
+	{
+		SearchCaret = std::clamp(SearchCaret, 0, static_cast<int>(SearchQuery.size()));
+		return;
+	}
+
+	const int Length = static_cast<int>(SearchQuery.size());
+	const int Start = std::clamp(std::min(SearchAnchor, SearchCaret), 0, Length);
+	const int End = std::clamp(std::max(SearchAnchor, SearchCaret), 0, Length);
+	SearchQuery.erase(static_cast<size_t>(Start), static_cast<size_t>(End - Start));
+	SearchCaret = Start;
+	SearchAnchor = -1;
+}
+
+void UiShell::SearchInsert(const std::wstring& Text)
+{
+	SearchEraseSelection();
+	SearchCaret = std::clamp(SearchCaret, 0, static_cast<int>(SearchQuery.size()));
+
+	const int Room = 40 - static_cast<int>(SearchQuery.size());
+	if (Text.empty())
+	{
+		RefreshSearch();
+		return;
+	}
+
+	if (Room <= 0)
+		return;
+
+	const size_t Count = std::min(Text.size(), static_cast<size_t>(Room));
+	SearchQuery.insert(static_cast<size_t>(SearchCaret), Text, 0, Count);
+	SearchCaret += static_cast<int>(Count);
+	SearchAnchor = -1;
+	RefreshSearch();
+}
+
+int UiShell::SearchHitAt(vec2 Point) const
+{
+	if (!SearchPopupOpen())
+		return -1;
+
+	const rect Popup = SearchPopupRect();
+
+	if (Popup.width() <= 0.f || !PointInRect(Popup, Point))
+		return -1;
+
+	const int Rows = std::clamp(static_cast<int>(SearchResults.size()), 0, 8);
+	if (Rows <= 0)
+		return -1;
+
+	const float RowHeight = 25.f * Scale;
+	const int Row = static_cast<int>((Point.y - Popup.top - 4.f * Scale) / RowHeight);
+	return Row >= 0 && Row < Rows ? Row : -1;
+}
+
+void UiShell::JumpToSearchHit(int Index)
+{
+	if (Index < 0 || Index >= static_cast<int>(SearchResults.size()))
+		return;
+
+	const SearchHit Hit = SearchIndex[static_cast<size_t>(SearchResults[static_cast<size_t>(Index)])];
+
+	if (Hit.Panel < 0 || Hit.Panel >= static_cast<int>(Workspace.Panels.size()) || !Workspace.Panels[Hit.Panel].Open)
+		return;
+
+	const int Group = Workspace.Panels[Hit.Panel].Group;
+	if (Group < 0)
+		return;
+
+	Workspace.ActivatePanel(Group, Hit.Panel);
+	ActiveGroup = Group;
+
+	if (Hit.Node >= 0)
+	{
+		if (PanelContent* Content = ContentForPanel(Hit.Panel))
+		{
+			// An inactive tab is not laid out every frame, so its node bounds are stale. Lay it out
+			// against the target group now, then scroll the owning container.
+			Content->Layout(GroupContentBounds(Group), Scale);
+
+			if (Hit.Node < Content->NodeCount())
+				Content->ScrollToNode(Hit.Node);
+		}
+	}
+
+	SearchFlashPanel = Hit.Panel;
+	SearchFlashNode = Hit.Node;
+	SearchFlashUntil = static_cast<double>(GetTickCount64()) + 1200.0;
+	SearchFocused = false;
+	SearchQuery.clear();
+	SearchCaret = 0;
+	SearchAnchor = -1;
+	SearchResults.clear();
+}
+
+void UiShell::DrawSearchField(int Group, const UiTheme& Theme)
+{
+	const rect Field = SearchRect(Group);
+	if (Field.width() <= 0.f)
+		return;
+
+	const bool Focused = SearchFocused && Group == ActiveGroup;
+	const bool Hovered = MouseInside && PointInRect(Field, Mouse);
+	const color Fill = color(0.020f, 0.024f, 0.031f, 0.94f);
+	const color Edge = Focused ? Theme.Accent : (Hovered ? Theme.Muted : Theme.Border);
+
+	renderer::draw_filled_rounded_rect(Field, 4.f * Scale, Fill);
+	renderer::draw_rounded_rect(Field, 4.f * Scale, 1.f * Scale, Edge);
+
+	const float Glyph = 12.f * Scale;
+	const rect GlyphBox(Field.left + 6.f * Scale, Field.center().y - Glyph * 0.5f,
+		Field.left + 6.f * Scale + Glyph, Field.center().y + Glyph * 0.5f);
+	DrawUiIcon(UiIcon::Search, GlyphBox, Focused ? Theme.Accent : Theme.Muted, 1.2f * Scale);
+
+	if (Focused && SearchAnchor >= 0 && !SearchQuery.empty())
+	{
+		const int Length = static_cast<int>(SearchQuery.size());
+		const int Start = std::clamp(std::min(SearchAnchor, SearchCaret), 0, Length);
+		const int End = std::clamp(std::max(SearchAnchor, SearchCaret), 0, Length);
+
+		if (End > Start)
+		{
+			const float Size = 11.5f * Scale;
+			const float Offset = SearchTextOffset(Group);
+			const std::wstring Prefix = SearchQuery.substr(0, static_cast<size_t>(Start));
+			const std::wstring Chosen = SearchQuery.substr(static_cast<size_t>(Start), static_cast<size_t>(End - Start));
+			const float X0 = Field.left + 22.f * Scale - Offset + renderer::measure_text(Prefix.c_str(), Size).width();
+			const float X1 = X0 + renderer::measure_text(Chosen.c_str(), Size).width();
+			const rect Inner(Field.left + 20.f * Scale, Field.top + 3.f * Scale,
+				Field.right - 4.f * Scale, Field.bottom - 3.f * Scale);
+			const rect Highlight(std::max(Inner.left, X0), Inner.top, std::min(Inner.right, X1), Inner.bottom);
+
+			if (Highlight.width() > 0.5f)
+			{
+				renderer::push_clip(Inner);
+				renderer::draw_filled_rounded_rect(Highlight, 2.f * Scale, WithAlpha(Theme.Accent, 0.28f));
+				renderer::pop_clip();
+			}
+		}
+	}
+}
+
+void UiShell::DrawSearchText(int Group, const UiTheme& Theme, const std::vector<rect>& Clips)
+{
+	const rect Field = SearchRect(Group);
+	if (Field.width() <= 0.f)
+		return;
+
+	const float Size = 11.5f * Scale;
+	const float Top = Field.center().y - renderer::line_height(Size) * 0.5f;
+	const float Left = Field.left + 22.f * Scale;
+	const float Offset = SearchFocused ? SearchTextOffset(Group) : 0.f;
+	const rect Area(Left, Field.top, Field.right - 6.f * Scale, Field.bottom);
+	const bool Empty = SearchQuery.empty();
+	const wchar_t* Label = Empty ? L"Search  (Ctrl+K)" : SearchQuery.c_str();
+	const color Tint = Empty ? Theme.Muted : Theme.Text;
+
+	for (const rect& Visible : Clips)
+	{
+		const rect Clip = IntersectRect(Area, Visible);
+		if (Clip.width() <= 0.f || Clip.height() <= 0.f)
+			continue;
+
+		renderer::push_clip(Clip);
+		renderer::draw_text(vec2(Left - Offset, Top), Size, text_align::left, Label, Tint);
+
+		if (SearchFocused)
+		{
+			const int Length = static_cast<int>(SearchQuery.size());
+			const int Caret = std::clamp(SearchCaret, 0, Length);
+			const std::wstring Prefix = SearchQuery.substr(0, static_cast<size_t>(Caret));
+			const float CaretX = Left - Offset + renderer::measure_text(Prefix.c_str(), Size).width() + 1.f * Scale;
+			renderer::draw_filled_rect(rect(CaretX, Field.top + 4.f * Scale, CaretX + 1.f * Scale, Field.bottom - 4.f * Scale), Theme.Accent);
+		}
+
+		renderer::pop_clip();
+	}
+}
+
+void UiShell::DrawSearchPopup()
+{
+	if (!SearchPopupOpen())
+		return;
+
+	const rect Popup = SearchPopupRect();
+	if (Popup.width() <= 0.f)
+		return;
+
+	const UiTheme& Theme = CurrentTheme();
+	const float RowHeight = 25.f * Scale;
+	const float Inset = 4.f * Scale;
+	const int Rows = std::clamp(static_cast<int>(SearchResults.size()), 0, 8);
+
+	renderer::draw_shadow(Popup, 14.f * Scale, Theme.Shadow);
+	renderer::draw_filled_rounded_rect(Popup, 5.f * Scale, Opaque(Theme.Menu));
+	renderer::draw_rounded_rect(Popup, 5.f * Scale, 1.f * Scale, Theme.MenuBorder);
+
+	if (Rows == 0)
+	{
+		const float Size = 11.5f * Scale;
+		renderer::draw_text(vec2(Popup.left + 10.f * Scale, Popup.center().y - renderer::line_height(Size) * 0.5f),
+			Size, text_align::left, L"No matching control", Theme.Muted);
+		return;
+	}
+
+	for (int Row = 0; Row < Rows; Row++)
+	{
+		const SearchHit& Hit = SearchIndex[static_cast<size_t>(SearchResults[static_cast<size_t>(Row)])];
+		const float Top = Popup.top + Inset + static_cast<float>(Row) * RowHeight;
+		const rect RowRect(Popup.left + Inset, Top, Popup.right - Inset, Top + RowHeight);
+		const bool Hovered = MouseInside && PointInRect(RowRect, Mouse);
+
+		if (Row == SearchSelection)
+			renderer::draw_filled_rounded_rect(RowRect, 3.f * Scale, Theme.AccentSoft);
+		else if (Hovered)
+			renderer::draw_filled_rounded_rect(RowRect, 3.f * Scale, Theme.TabHover);
+
+		if (Row == SearchSelection)
+			renderer::draw_filled_rounded_rect(rect(RowRect.left, RowRect.top + 3.f * Scale, RowRect.left + 2.f * Scale, RowRect.bottom - 3.f * Scale),
+				1.f * Scale, Theme.Accent);
+
+		const std::wstring Group = Hit.Panel >= 0 && Hit.Panel < static_cast<int>(Workspace.Panels.size())
+			? UiUpper(Workspace.Panels[Hit.Panel].Title) : std::wstring();
+		const float GroupSize = 9.5f * Scale;
+		const float GroupWidth = Group.empty() ? 0.f : renderer::measure_text(Group.c_str(), GroupSize).width();
+		const float Size = 11.5f * Scale;
+		const float TextTop = RowRect.center().y - renderer::line_height(Size) * 0.5f;
+
+		renderer::draw_text(vec2(RowRect.left + 9.f * Scale, TextTop), Size, text_align::left, Hit.Label.c_str(), Theme.Text);
+
+		if (!Group.empty())
+			renderer::draw_text(vec2(RowRect.right - 8.f * Scale - GroupWidth, RowRect.center().y - renderer::line_height(GroupSize) * 0.5f),
+				GroupSize, text_align::left, Group.c_str(), Theme.Muted);
+	}
+}
+
+void UiShell::DrawFooter(int Group, const UiTheme& Theme)
+{
+	if (!OverlayWindowed || Group < 0 || Group >= static_cast<int>(Workspace.Groups.size()) || !Workspace.Groups[Group].InUse)
+		return;
+
+	const GroupItem& Item = Workspace.Groups[Group];
+	if (Item.Container >= 0)
+		return;
+
+	const float Height = UiFooterHeight * Scale;
+	if (Height < 2.f || Item.Bounds.height() < Height + 4.f * Scale)
+		return;
+
+	const rect Strip(Item.Bounds.left, Item.Bounds.bottom - Height, Item.Bounds.right, Item.Bounds.bottom);
+	const float Radius = UiRadius * Scale;
+
+	renderer::draw_filled_rounded_rect(Strip, Radius, Theme.Header);
+	renderer::draw_filled_rect(rect(Strip.left, Strip.top, Strip.right, Strip.top + Radius), Theme.Header);
+	renderer::draw_filled_rect(rect(Strip.left, Strip.top, Strip.right, Strip.top + 1.f * Scale), Theme.Border);
+}
+
+void UiShell::DrawFooterText(int Group, const std::vector<rect>& Clips)
+{
+	if (!OverlayWindowed || Group < 0 || Group >= static_cast<int>(Workspace.Groups.size()) || !Workspace.Groups[Group].InUse)
+		return;
+
+	const GroupItem& Item = Workspace.Groups[Group];
+	if (Item.Container >= 0)
+		return;
+
+	const UiTheme& Theme = CurrentTheme();
+	const float Height = UiFooterHeight * Scale;
+	if (Height < 2.f || Item.Bounds.height() < Height + 4.f * Scale)
+		return;
+
+	const rect Strip(Item.Bounds.left, Item.Bounds.bottom - Height, Item.Bounds.right, Item.Bounds.bottom);
+	const float Size = 10.5f * Scale;
+	const float Top = Strip.center().y - renderer::line_height(Size) * 0.5f;
+	wchar_t Fps[32];
+	swprintf_s(Fps, L"%.0f FPS", FpsAverage);
+
+	for (const rect& Visible : Clips)
+	{
+		const rect Clip = IntersectRect(Strip, Visible);
+		if (Clip.width() <= 0.f || Clip.height() <= 0.f)
+			continue;
+
+		renderer::push_clip(Clip);
+
+		if (!StatusText.empty())
+			renderer::draw_text(vec2(Strip.left + 10.f * Scale, Top), Size, text_align::left, StatusText.c_str(), Theme.Text);
+
+		if (!FooterHint.empty())
+		{
+			const float Width = renderer::measure_text(FooterHint.c_str(), Size).width();
+			renderer::draw_text(vec2(Strip.center().x - Width * 0.5f, Top), Size, text_align::left, FooterHint.c_str(), Theme.Muted);
+		}
+
+		renderer::draw_text(vec2(Strip.right - 10.f * Scale, Top), Size, text_align::right, Fps, Theme.Muted);
+		renderer::pop_clip();
+	}
 }
 
 bool UiShell::IsPanelActive(int Panel) const
@@ -609,6 +1352,26 @@ void UiShell::DispatchContentMouseDown(int Group, vec2 Point)
 
 void UiShell::DrawContentOverlay()
 {
+	if (SearchFlashNode >= 0 && static_cast<double>(GetTickCount64()) < SearchFlashUntil)
+	{
+		if (PanelContent* Content = ContentForPanel(SearchFlashPanel))
+		{
+			if (SearchFlashNode < Content->NodeCount())
+			{
+				const rect Bounds = Content->Node(SearchFlashNode).Bounds;
+				const float Pulse = 0.6f + 0.4f * std::sin(static_cast<float>(GetTickCount64()) * 0.012f);
+				renderer::draw_rounded_glow(Bounds, 6.f * Scale, WithAlpha(CurrentTheme().Accent, 0.18f * Pulse), 10.f * Scale);
+				renderer::draw_rounded_rect(Bounds, 6.f * Scale, 1.5f * Scale, WithAlpha(CurrentTheme().Accent, 0.65f * Pulse));
+			}
+		}
+	}
+	else if (SearchFlashNode >= 0)
+	{
+		SearchFlashNode = -1;
+	}
+
+	DrawSearchPopup();
+
 	if (OpenDropPanel < 0 || OpenDropNode < 0)
 		return;
 
@@ -653,7 +1416,7 @@ bool UiShell::HandleContentOverlay(vec2 Point)
 
 bool UiShell::ModalOpen() const
 {
-	return SettingsOpen || MenuOpen || PickerOpen;
+	return SettingsOpen || PickerOpen;
 }
 
 void UiShell::UpdateHover(float Delta)
@@ -768,6 +1531,13 @@ void UiShell::BuildOccluders()
 {
 	OverlayOccluders.clear();
 
+	if (SearchPopupOpen())
+	{
+		const rect Popup = SearchPopupRect();
+		if (Popup.width() > 0.f)
+			OverlayOccluders.push_back(Popup);
+	}
+
 	if (SettingsOpen)
 	{
 		// The card floats over the workspace, so only the content it covers has to stop drawing text.
@@ -779,9 +1549,6 @@ void UiShell::BuildOccluders()
 		if (PanelContent* Content = ContentForPanel(OpenDropPanel))
 			OverlayOccluders.push_back(Content->DropdownPopup(OpenDropNode, rect(0.f, 0.f, ClientSize.x, ClientSize.y)));
 	}
-
-	if (MenuOpen)
-		OverlayOccluders.push_back(MenuRect);
 
 	if (PickerOpen)
 		OverlayOccluders.push_back(PickerRect);
@@ -847,16 +1614,76 @@ rect UiShell::PickerCloseRect() const
 		PickerRect.right - 10.f * Scale, PickerRect.top + 29.f * Scale);
 }
 
+rect UiShell::OverlayGearRect(int Group) const
+{
+	if (!OverlayWindowed || Group < 0 || Group >= static_cast<int>(Workspace.Groups.size()) || !Workspace.Groups[Group].InUse)
+		return rect();
+
+	const GroupItem& Item = Workspace.Groups[Group];
+	if (Item.Bounds.width() < 360.f * Scale || Item.Header.height() < 1.f)
+		return rect();
+
+	const float Size = 24.f * Scale;
+	const float Right = Item.Bounds.right - 6.f * Scale - Size;
+	const float Top = std::round(Item.Header.center().y - Size * 0.5f);
+	return UiSnap(rect(Right - Size, Top, Right, Top + Size));
+}
+
+rect UiShell::OverlayRectsRect(int Group) const
+{
+	const rect Gear = OverlayGearRect(Group);
+	if (Gear.width() <= 0.f)
+		return rect();
+
+	const float Gap = 6.f * Scale;
+	return UiSnap(rect(Gear.left - Gap - Gear.width(), Gear.top, Gear.left - Gap, Gear.bottom));
+}
+
+rect UiShell::ContainerGearRect(int Container) const
+{
+	if (!OverlayWindowed || Container < 0 || Container >= static_cast<int>(Workspace.Containers.size()) ||
+		!Workspace.Containers[Container].InUse)
+		return rect();
+
+	const rect Header = ContainerHeaderBounds(Workspace.Containers[Container].Bounds, Scale);
+	if (Header.width() < 90.f * Scale || Header.height() < 1.f)
+		return rect();
+
+	const float Size = 18.f * Scale;
+	const float Right = Header.right - 5.f * Scale - Size;
+	const float Top = std::round(Header.center().y - Size * 0.5f);
+	return UiSnap(rect(Right - Size, Top, Right, Top + Size));
+}
+
+rect UiShell::ContainerRectsRect(int Container) const
+{
+	const rect Gear = ContainerGearRect(Container);
+	if (Gear.width() <= 0.f)
+		return rect();
+
+	const float Gap = 5.f * Scale;
+	return UiSnap(rect(Gear.left - Gap - Gear.width(), Gear.top, Gear.left - Gap, Gear.bottom));
+}
+
 void UiShell::UpdateMetrics()
 {
-	ClientSize = renderer::display_size();
+	ClientSize = Overlay ? ExternalSize : renderer::display_size();
 	Workspace.AllowNewTabs = PanelCreation;
 
-	const float BarHeight = UiAppBarHeight * Scale;
+	// In windowed overlay mode the shell is one floating group: no full-width app bar, and the
+	// dock area is only the clamp region for dragging/resizing that window.
+	const float BarHeight = OverlayWindowed ? 0.f : UiAppBarHeight * Scale;
 	const float Pad = 8.f * Scale;
 
-	AppBarRect = rect(0.f, 0.f, ClientSize.x, BarHeight);
-	WorkspaceRect = rect(Pad, BarHeight + Pad, std::max(Pad, ClientSize.x - Pad), std::max(BarHeight + Pad, ClientSize.y - Pad));
+	AppBarRect = OverlayWindowed ? rect() : rect(0.f, 0.f, ClientSize.x, BarHeight);
+	WorkspaceRect = OverlayWindowed
+		? rect(Pad, Pad, std::max(Pad, ClientSize.x - Pad), std::max(Pad, ClientSize.y - Pad))
+		: rect(Pad, BarHeight + Pad, std::max(Pad, ClientSize.x - Pad), std::max(BarHeight + Pad, ClientSize.y - Pad));
+
+	// Reserve room in every group header for the settings / debug buttons and the search field.
+	Workspace.HeaderRightInset = OverlayWindowed
+		? 64.f * Scale + (SearchEnabled ? (UiSearchWidth + 8.f) * Scale : 0.f)
+		: 0.f;
 
 	const float ButtonSize = 30.f * Scale;
 	SettingsButton = rect(10.f * Scale, (BarHeight - ButtonSize) * 0.5f,
@@ -898,7 +1725,7 @@ void UiShell::UpdateMetrics()
 		DebugRight, (BarHeight + ButtonSize) * 0.5f));
 
 	const float CardWidth = 700.f * Scale;
-	const float CardHeight = 430.f * Scale;
+	const float CardHeight = 540.f * Scale;
 	const float CardLeft = std::round((ClientSize.x - CardWidth) * 0.5f);
 	const float CardTop = std::round((ClientSize.y - CardHeight) * 0.5f);
 	SettingsCard = rect(CardLeft, CardTop, CardLeft + CardWidth, CardTop + CardHeight);
@@ -922,9 +1749,9 @@ void UiShell::UpdateMetrics()
 		ThemeRows.push_back(rect(Left, Top, Left + CellWidth, Top + CellHeight));
 	}
 
-	GlassToggle = rect(RowLeft, CardTop + 278.f * Scale, RowLeft + 150.f * Scale, CardTop + 306.f * Scale);
-	GlassSlider = rect(RowLeft, CardTop + 332.f * Scale, RowLeft + 250.f * Scale, CardTop + 356.f * Scale);
-	SurfaceSlider = rect(RowLeft, CardTop + 382.f * Scale, RowLeft + 250.f * Scale, CardTop + 406.f * Scale);
+	GlassToggle = rect(RowLeft, CardTop + 398.f * Scale, RowLeft + 150.f * Scale, CardTop + 426.f * Scale);
+	GlassSlider = rect(RowLeft, CardTop + 448.f * Scale, RowLeft + 250.f * Scale, CardTop + 472.f * Scale);
+	SurfaceSlider = rect(RowLeft, CardTop + 498.f * Scale, RowLeft + 250.f * Scale, CardTop + 522.f * Scale);
 
 	ColorRows.clear();
 	const float ColorLeft = CardLeft + 330.f * Scale;
@@ -946,7 +1773,7 @@ void UiShell::Frame()
 	renderer::begin_scene();
 
 	const UINT Dpi = GetDpiForWindow(Window);
-	Scale = static_cast<float>(Dpi ? Dpi : 96) / UiScaleBase;
+	Scale = Overlay ? (OverlayScale > 0.f ? OverlayScale : 1.f) : static_cast<float>(Dpi ? Dpi : 96) / UiScaleBase;
 
 	if (!Ready)
 		EnsureStartup();
@@ -954,7 +1781,9 @@ void UiShell::Frame()
 	UpdateMetrics();
 
 	const UiTheme& Theme = CurrentTheme();
-	renderer::draw_filled_rect(rect(0.f, 0.f, ClientSize.x, ClientSize.y), Theme.Workspace);
+	// The overlay never paints outside the floating group: the game frame is already in the target.
+	if (!OverlayWindowed)
+		renderer::draw_filled_rect(rect(0.f, 0.f, ClientSize.x, ClientSize.y), Theme.Workspace);
 
 	const bool AreaChanged = LayoutSeen &&
 		(LastLayoutArea.left != WorkspaceRect.left || LastLayoutArea.top != WorkspaceRect.top ||
@@ -966,19 +1795,14 @@ void UiShell::Frame()
 	Workspace.Layout(WorkspaceRect, Scale);
 
 	const float Delta = std::clamp(renderer::delta_time(), 0.f, 0.05f);
+	if (Delta > 0.f)
+	{
+		const float Fps = 1.f / Delta;
+		FpsAverage = FpsAverage <= 0.f ? Fps : FpsAverage + (Fps - FpsAverage) * 0.08f;
+	}
+
 	Workspace.StepAnimations(Delta);
 	UpdateMotion(Delta);
-
-	if (RenamingPanel >= 0)
-	{
-		CaretTimer += Delta;
-		CaretVisible = (static_cast<int>(CaretTimer) % 2) == 0;
-	}
-	else
-	{
-		CaretTimer = 0.f;
-		CaretVisible = true;
-	}
 
 	if (ActiveGroup >= 0 && (ActiveGroup >= static_cast<int>(Workspace.Groups.size()) || !Workspace.Groups[ActiveGroup].InUse))
 		ActiveGroup = Workspace.DefaultGroup();
@@ -998,6 +1822,12 @@ void UiShell::Frame()
 		}
 
 		PendingRefresh.clear();
+		SearchIndexBuilt = false;
+		if (SearchFocused && !SearchQuery.empty())
+		{
+			BuildSearchIndex();
+			RefreshSearch();
+		}
 	}
 
 	LayoutContents(Delta);
@@ -1013,23 +1843,22 @@ void UiShell::Frame()
 	for (int Group : DockedOrder)
 		DrawGroup(Group);
 
-	DrawDividers();
+	DrawDividers(Workspace.Root);
 
-	for (int Group : Workspace.FloatingOrder)
-		DrawGroup(Group);
+	for (int Ref : Workspace.WindowOrder)
+	{
+		if (IsContainerWindow(Ref))
+			DrawContainer(ContainerFromWindowRef(Ref));
+		else if (Ref >= 0 && Ref < static_cast<int>(Workspace.Groups.size()) && Workspace.Groups[Ref].InUse)
+			DrawGroup(Ref);
+	}
 
-	for (int Group : DockedOrder)
-		DrawGroupText(Group);
-
-	for (int Group : Workspace.FloatingOrder)
+	for (int Group : DrawOrder)
 		DrawGroupText(Group);
 
 	DrawContentOverlay();
 	DrawTooltip();
 	DrawDragOverlay();
-
-	if (MenuOpen)
-		DrawContextMenu();
 
 	if (SettingsOpen)
 		DrawSettings();
@@ -1045,6 +1874,10 @@ void UiShell::Frame()
 
 void UiShell::DrawAppBar()
 {
+	// The overlay has no app bar: the floating group carries the gear and layout buttons itself.
+	if (OverlayWindowed)
+		return;
+
 	const UiTheme& Theme = CurrentTheme();
 
 	renderer::draw_filled_rect(AppBarRect, Theme.Window);
@@ -1169,10 +2002,35 @@ void UiShell::BuildGroupClips()
 
 	DrawOrder = DockedOrder;
 
-	for (int Group : Workspace.FloatingOrder)
+	const std::function<void(int)> CollectContainer = [&](int Node)
 	{
-		if (Group >= 0 && Group < static_cast<int>(Workspace.Groups.size()) && Workspace.Groups[Group].InUse)
-			DrawOrder.push_back(Group);
+		if (Node < 0 || Node >= static_cast<int>(Workspace.Nodes.size()) || !Workspace.Nodes[Node].InUse)
+			return;
+
+		if (Workspace.Nodes[Node].Leaf)
+		{
+			const int Group = Workspace.Nodes[Node].Group;
+			if (Group >= 0 && Group < static_cast<int>(Workspace.Groups.size()) && Workspace.Groups[Group].InUse)
+				DrawOrder.push_back(Group);
+			return;
+		}
+
+		CollectContainer(Workspace.Nodes[Node].First);
+		CollectContainer(Workspace.Nodes[Node].Second);
+	};
+
+	for (int Ref : Workspace.WindowOrder)
+	{
+		if (IsContainerWindow(Ref))
+		{
+			const int Container = ContainerFromWindowRef(Ref);
+			if (Container >= 0 && Container < static_cast<int>(Workspace.Containers.size()) && Workspace.Containers[Container].InUse)
+				CollectContainer(Workspace.Containers[Container].Root);
+			continue;
+		}
+
+		if (Ref >= 0 && Ref < static_cast<int>(Workspace.Groups.size()) && Workspace.Groups[Ref].InUse)
+			DrawOrder.push_back(Ref);
 	}
 
 	GroupClips.assign(Workspace.Groups.size(), std::vector<rect>());
@@ -1277,8 +2135,7 @@ void UiShell::DrawGroupText(int Group)
 			continue;
 
 		const bool Active = Tab.Panel == Item.Active;
-		const bool Renaming = Tab.Panel == RenamingPanel;
-		const float TextRight = Tab.Close.width() > 0.f ? Tab.Close.left - 2.f * Scale : Tab.Bounds.right - 4.f * Scale;
+		const float TextRight = Tab.Bounds.right - 4.f * Scale;
 		const rect TextClip(Tab.Bounds.left + 2.f * Scale, Tab.Bounds.top, TextRight, Tab.Bounds.bottom);
 
 		// Clips already exclude every overlay and higher floating group, so covered parts of the label are
@@ -1292,21 +2149,24 @@ void UiShell::DrawGroupText(int Group)
 
 			renderer::push_clip(Clip);
 
-			if (Renaming)
-			{
-				DrawRenameField(Tab, Theme);
-			}
-			else
 			{
 				const float Top = Tab.Bounds.center().y - renderer::line_height(Size) * 0.5f;
+				const std::wstring Label = UiUpper(Workspace.Panels[Tab.Panel].Title);
+				const color TabTint = Active
+					? (OverlayWindowed ? color(0.031f, 0.036f, 0.047f, 1.f) : Theme.Text)
+					: Theme.Muted;
 				renderer::draw_text(vec2(Tab.Bounds.left + UiTabTextInset * Scale, Top), Size, text_align::left,
-					Workspace.Panels[Tab.Panel].Title.c_str(), WithAlpha(Active ? Theme.Text : Theme.Muted, SettingsOpen ? 0.45f : 1.f));
+					Label.c_str(), WithAlpha(TabTint, SettingsOpen ? 0.45f : 1.f));
 			}
 
 			renderer::pop_clip();
 		}
 	}
 
+	if (OverlayWindowed && SearchEnabled)
+		DrawSearchText(Group, Theme, Clips);
+
+	DrawFooterText(Group, Clips);
 	DrawGroupContentText(Group, Theme, Clips);
 }
 
@@ -1333,11 +2193,18 @@ void UiShell::DrawGroup(int GroupIndex)
 	if (Item.Floating && Fill.a > 0.98f)
 		renderer::draw_shadow(Bounds, 18.f * Scale, Theme.Shadow);
 
+	// A faint coral halo separates the window from bright game frames without dimming them.
+	if (Item.Floating)
+		renderer::draw_rounded_glow(Bounds, Radius, WithAlpha(Theme.Accent, 0.035f), 16.f * Scale);
+
 	renderer::draw_filled_rounded_rect(Bounds, Radius, Fill);
 	DrawTabStrip(GroupIndex);
 	DrawGroupContent(GroupIndex, Theme);
+	DrawFooter(GroupIndex, Theme);
 
-	if (Item.Floating)
+	// Floating windows and container panes both get an outline; the container's own frame is
+	// drawn by DrawContainer, so the pane border reads as its child edge.
+	if (Item.Floating || Item.Container >= 0)
 		renderer::draw_rounded_rect(Bounds, Radius, 1.f, UiMix(Theme.Border, Theme.Muted, 0.25f));
 
 	if (GroupIndex == ActiveGroup)
@@ -1345,7 +2212,7 @@ void UiShell::DrawGroup(int GroupIndex)
 		const float Outset = 1.f * Scale;
 		const float OutlineRadius = Radius + Outset;
 		renderer::draw_rounded_rect(rect(Bounds.left - Outset, Bounds.top - Outset, Bounds.right + Outset, Bounds.bottom + Outset),
-			OutlineRadius, 1.f * Scale, WithAlpha(Theme.Accent, GlassMode ? 0.30f : 0.20f));
+			OutlineRadius, 1.f * Scale, WithAlpha(Theme.Accent, GlassMode ? 0.14f : 0.20f));
 	}
 }
 
@@ -1372,42 +2239,29 @@ void UiShell::DrawTabStrip(int GroupIndex)
 	{
 		const bool Active = Tab.Panel == Item.Active;
 		const bool Hovered = HoverHere && PointInRect(Tab.Bounds, Mouse);
-		const bool Renaming = Tab.Panel == RenamingPanel;
 
-		if (Active || Renaming)
+		if (Active)
 		{
-			renderer::draw_filled_rounded_rect(Tab.Bounds, 4.f * Scale, Theme.TabActive);
-			renderer::draw_filled_rect(rect(Tab.Bounds.left, Tab.Bounds.center().y, Tab.Bounds.right, Tab.Bounds.bottom), Theme.TabActive);
+			if (OverlayWindowed)
+			{
+				renderer::draw_rounded_glow(Tab.Bounds, 4.f * Scale, WithAlpha(Theme.Accent, 0.16f), 6.f * Scale);
+				renderer::draw_filled_rounded_rect(Tab.Bounds, 4.f * Scale, Theme.Accent);
+			}
+			else
+			{
+				renderer::draw_filled_rounded_rect(Tab.Bounds, 4.f * Scale, Theme.TabActive);
+				renderer::draw_filled_rect(rect(Tab.Bounds.left, Tab.Bounds.center().y, Tab.Bounds.right, Tab.Bounds.bottom), Theme.TabActive);
 
-			// Selection indicator over the header rule: accent in the focused group, neutral elsewhere.
-			const float Indicator = std::max(1.f, std::round(2.f * Scale));
-			const color IndicatorTint = GroupIndex == ActiveGroup ? Theme.Accent : UiMix(Theme.Border, Theme.Muted, 0.45f);
-			renderer::draw_filled_rect(rect(Tab.Bounds.left, Tab.Bounds.bottom - Indicator, Tab.Bounds.right, Tab.Bounds.bottom), IndicatorTint);
+				// Selection indicator over the header rule: accent in the focused group, neutral elsewhere.
+				const float Indicator = std::max(1.f, std::round(2.f * Scale));
+				const color IndicatorTint = GroupIndex == ActiveGroup ? Theme.Accent : UiMix(Theme.Border, Theme.Muted, 0.45f);
+				renderer::draw_filled_rect(rect(Tab.Bounds.left, Tab.Bounds.bottom - Indicator, Tab.Bounds.right, Tab.Bounds.bottom), IndicatorTint);
+			}
 		}
 		else if (Hovered)
 		{
 			renderer::draw_filled_rounded_rect(Tab.Bounds, 4.f * Scale, Theme.TabHover);
 			renderer::draw_filled_rect(rect(Tab.Bounds.left, Tab.Bounds.center().y, Tab.Bounds.right, Tab.Bounds.bottom), Theme.TabHover);
-		}
-
-		if (Renaming)
-		{
-			renderer::draw_rounded_rect(Tab.Bounds, 4.f * Scale, 1.5f * Scale, Theme.Accent);
-		}
-
-		const bool HasClose = Tab.Close.width() > 0.f;
-		const bool CloseHover = HasClose && HoverHere && PointInRect(Tab.Close, Mouse);
-		const bool ShowClose = Active || Hovered || CloseHover;
-		const float CloseGlyph = 12.f * Scale;
-
-		if (CloseHover)
-		{
-			renderer::draw_filled_rounded_rect(Tab.Close, 4.f * Scale, WithAlpha(Theme.Text, 0.12f));
-			DrawCloseGlyph(Tab.Close, CloseGlyph, Theme.Text);
-		}
-		else if (ShowClose && HasClose)
-		{
-			DrawCloseGlyph(Tab.Close, CloseGlyph, Active ? Theme.Muted : WithAlpha(Theme.Muted, 0.75f));
 		}
 	}
 
@@ -1418,6 +2272,35 @@ void UiShell::DrawTabStrip(int GroupIndex)
 			renderer::draw_filled_rounded_rect(Item.NewTab, 5.f * Scale, Theme.TabHover);
 
 		DrawPlusGlyph(Item.NewTab, 15.f * Scale, NewHover ? Theme.Text : Theme.Muted);
+	}
+
+	if (OverlayWindowed && SearchEnabled)
+		DrawSearchField(GroupIndex, Theme);
+
+	if (OverlayWindowed && Item.Floating)
+	{
+		const rect Gear = OverlayGearRect(GroupIndex);
+		const rect Rects = OverlayRectsRect(GroupIndex);
+		const bool Over = HoverHere && !ModalOpen();
+
+		if (Gear.width() > 0.f)
+		{
+			const bool GearHover = Over && PointInRect(Gear, Mouse);
+			if (GearHover || SettingsOpen)
+				renderer::draw_filled_rounded_rect(Gear, 5.f * Scale, Theme.TabHover);
+			DrawGear(Gear.center(), 8.f * Scale, GearHover || SettingsOpen ? Theme.Text : Theme.Muted);
+		}
+
+		if (Rects.width() > 0.f)
+		{
+			const bool RectsHover = Over && PointInRect(Rects, Mouse);
+			if (RectsHover || DebugRects)
+				renderer::draw_filled_rounded_rect(Rects, 5.f * Scale, Theme.TabHover);
+			const float Glyph = 13.f * Scale;
+			DrawUiIcon(UiIcon::Grid, rect(Rects.center().x - Glyph * 0.5f, Rects.center().y - Glyph * 0.5f,
+				Rects.center().x + Glyph * 0.5f, Rects.center().y + Glyph * 0.5f),
+				RectsHover || DebugRects ? Theme.Text : Theme.Muted, 1.3f * Scale);
+		}
 	}
 }
 
@@ -1444,25 +2327,6 @@ void UiShell::DrawTabDropMarker(int Group)
 	const float Half = std::max(1.f, std::round(Scale));
 	X = std::round(X);
 	renderer::draw_filled_rounded_rect(rect(X - Half, TabBounds.top, X + Half, TabBounds.bottom), Half, CurrentTheme().Accent);
-}
-
-void UiShell::DrawRenameField(const TabRect& Tab, const UiTheme& Theme)
-{
-	if (Tab.Panel < 0 || Tab.Panel >= static_cast<int>(Workspace.Panels.size()))
-		return;
-
-	const float Size = UiTabTextSize * Scale;
-	const float Top = Tab.Bounds.center().y - renderer::line_height(Size) * 0.5f;
-
-	renderer::draw_text(vec2(Tab.Bounds.left + UiTabTextInset * Scale, Top), Size, text_align::left, RenameText.c_str(), Theme.Text);
-
-	const float TextWidth = renderer::measure_text(RenameText.c_str(), Size).width();
-	const float CaretX = Tab.Bounds.left + UiTabTextInset * Scale + TextWidth + Scale;
-
-	if (CaretVisible)
-	{
-		renderer::draw_filled_rect(rect(CaretX, Top, CaretX + Scale, Top + renderer::line_height(Size)), Theme.Accent);
-	}
 }
 
 void UiShell::ApplyBackdrop()
@@ -1656,30 +2520,102 @@ void UiShell::DrawColorPicker()
 	DrawCloseGlyph(Close, 14.f * Scale, CloseHover ? Theme.Text : Theme.Muted);
 }
 
-void UiShell::DrawDividers()
+void UiShell::DrawContainer(int ContainerIndex)
 {
+	if (ContainerIndex < 0 || ContainerIndex >= static_cast<int>(Workspace.Containers.size()) || !Workspace.Containers[ContainerIndex].InUse)
+		return;
+
 	const UiTheme& Theme = CurrentTheme();
+	const ContainerItem& Container = Workspace.Containers[ContainerIndex];
+	const rect Bounds = Container.Bounds;
 
-	for (size_t Index = 0; Index < Workspace.Nodes.size(); Index++)
+	if (Bounds.width() < 2.f || Bounds.height() < 2.f)
+		return;
+
+	const float Radius = UiRadius * Scale;
+	const std::function<void(int)> DrawNode = [&](int Node)
 	{
-		const LayoutNode& Node = Workspace.Nodes[Index];
-		if (!Node.InUse || Node.Leaf)
-			continue;
+		if (Node < 0 || Node >= static_cast<int>(Workspace.Nodes.size()) || !Workspace.Nodes[Node].InUse)
+			return;
 
-		const bool Hovered = (MouseInside && !ModalOpen() && Drag.Kind == 0 && PointInRect(Node.Divider, Mouse) && Workspace.GroupAt(Mouse) < 0) ||
-			(Drag.Kind == 3 && Drag.Divider == static_cast<int>(Index));
+		if (Workspace.Nodes[Node].Leaf)
+		{
+			DrawGroup(Workspace.Nodes[Node].Group);
+			return;
+		}
 
-		const color Tint = Hovered ? Theme.Accent : Theme.Border;
-		const vec2 Center(std::round(Node.Divider.center().x), std::round(Node.Divider.center().y));
-		const float Half = std::max(1.f, std::round(Scale));
-		const float Length = std::round(18.f * Scale);
+		DrawNode(Workspace.Nodes[Node].First);
+		DrawNode(Workspace.Nodes[Node].Second);
+	};
 
-		// Grab handle: an even-width bar on whole pixels, so both long edges are crisp.
-		if (Node.Horizontal)
-			renderer::draw_filled_rounded_rect(rect(Center.x - Half, Center.y - Length, Center.x + Half, Center.y + Length), Half, Tint);
-		else
-			renderer::draw_filled_rounded_rect(rect(Center.x - Length, Center.y - Half, Center.x + Length, Center.y + Half), Half, Tint);
+	renderer::draw_shadow(Bounds, 18.f * Scale, Theme.Shadow);
+	renderer::draw_filled_rounded_rect(Bounds, Radius, Theme.Panel);
+
+	const rect Header = ContainerHeaderBounds(Bounds, Scale);
+	// The bar keeps its neutral fill as the move surface; it has no hover highlight or outline.
+	const bool HeaderHover = MouseInside && !ModalOpen() && Drag.Kind == 0 && PointInRect(Header, Mouse);
+	renderer::draw_filled_rounded_rect(Header, 6.f * Scale, Theme.Header);
+
+	const rect Grip(Header.left + 8.f * Scale, Header.top, Header.left + 22.f * Scale, Header.bottom);
+	DrawGripGlyph(Grip, Theme.Muted);
+
+	if (OverlayWindowed)
+	{
+		const rect Gear = ContainerGearRect(ContainerIndex);
+		const rect Rects = ContainerRectsRect(ContainerIndex);
+
+		const bool OnGear = HeaderHover && PointInRect(Gear, Mouse);
+		if (Gear.width() > 0.f)
+		{
+			if (OnGear || SettingsOpen)
+				renderer::draw_filled_rounded_rect(Gear, 4.f * Scale, Theme.TabHover);
+			DrawGear(Gear.center(), 7.f * Scale, OnGear || SettingsOpen ? Theme.Text : Theme.Muted);
+		}
+
+		const bool OnRects = HeaderHover && PointInRect(Rects, Mouse);
+		if (Rects.width() > 0.f)
+		{
+			if (OnRects || DebugRects)
+				renderer::draw_filled_rounded_rect(Rects, 4.f * Scale, Theme.TabHover);
+			const float Glyph = 12.f * Scale;
+			DrawUiIcon(UiIcon::Grid, rect(Rects.center().x - Glyph * 0.5f, Rects.center().y - Glyph * 0.5f,
+				Rects.center().x + Glyph * 0.5f, Rects.center().y + Glyph * 0.5f),
+				OnRects || DebugRects ? Theme.Text : Theme.Muted, 1.2f * Scale);
+		}
 	}
+
+	DrawNode(Container.Root);
+	DrawDividers(Container.Root);
+
+	renderer::draw_rounded_rect(Bounds, Radius, 1.f, UiMix(Theme.Border, Theme.Muted, 0.25f));
+}
+
+void UiShell::DrawDividers(int RootNode)
+{
+	if (RootNode < 0 || RootNode >= static_cast<int>(Workspace.Nodes.size()) || !Workspace.Nodes[RootNode].InUse)
+		return;
+
+	const LayoutNode& Node = Workspace.Nodes[RootNode];
+	if (Node.Leaf)
+		return;
+
+	const UiTheme& Theme = CurrentTheme();
+	const bool Hovered = (MouseInside && !ModalOpen() && Drag.Kind == 0 && PointInRect(Node.Divider, Mouse) && Workspace.GroupAt(Mouse) < 0) ||
+		(Drag.Kind == 3 && Drag.Divider == RootNode);
+
+	const color Tint = Hovered ? Theme.Accent : Theme.Border;
+	const vec2 Center(std::round(Node.Divider.center().x), std::round(Node.Divider.center().y));
+	const float Half = std::max(1.f, std::round(Scale));
+	const float Length = std::round(18.f * Scale);
+
+	// Grab handle: an even-width bar on whole pixels, so both long edges are crisp.
+	if (Node.Horizontal)
+		renderer::draw_filled_rounded_rect(rect(Center.x - Half, Center.y - Length, Center.x + Half, Center.y + Length), Half, Tint);
+	else
+		renderer::draw_filled_rounded_rect(rect(Center.x - Length, Center.y - Half, Center.x + Length, Center.y + Half), Half, Tint);
+
+	DrawDividers(Node.First);
+	DrawDividers(Node.Second);
 }
 
 void UiShell::DrawDragOverlay()
@@ -1711,15 +2647,24 @@ void UiShell::DrawDragOverlay()
 
 		if (Workspace.Groups[Drag.Target].Floating)
 		{
-			if (Drag.Zone == DockZone::Center)
+			if (Drag.Zone != DockZone::None)
 			{
+				const rect Source = (ZoneAnimValid && ZoneMotionGroup == Drag.Target) ? ZoneAnimRect : Bounds;
 				const float Inset = 2.f * Scale;
-				const rect ZoneRect(Bounds.left + Inset, Bounds.top + Inset, Bounds.right - Inset, Bounds.bottom - Inset);
+				const rect ZoneRect(Source.left + Inset, Source.top + Inset,
+					Source.right - Inset, Source.bottom - Inset);
+
 				renderer::draw_filled_rounded_rect(ZoneRect, 8.f * Scale, WithAlpha(Theme.AccentSoft, GuideAlpha));
 				renderer::draw_rounded_rect(ZoneRect, 8.f * Scale, 2.f * Scale, WithAlpha(Theme.Accent, GuideAlpha));
 
-				if (Drag.Kind == 1)
+				if (Drag.Kind == 1 && Drag.Zone == DockZone::Center)
 					DrawTabDropMarker(Drag.Target);
+				else if (Drag.Zone != DockZone::Center)
+				{
+					const float LabelSize = 10.f * Scale;
+					renderer::draw_text(vec2(ZoneRect.center().x, ZoneRect.center().y - renderer::line_height(LabelSize) * 0.5f),
+						LabelSize, text_align::center, L"SPLIT", WithAlpha(Theme.Text, GuideAlpha));
+				}
 			}
 		}
 		else
@@ -1883,8 +2828,9 @@ void UiShell::DrawEdgePreview(float Alpha)
 		Drag.EdgeZone == DockZone::Top || Drag.EdgeZone == DockZone::Bottom;
 	const float LabelSize = 10.f * Scale;
 	const float LabelTop = Preview.center().y - renderer::line_height(LabelSize) * 0.5f;
+	const wchar_t* Label = (OverlayWindowed || !Half) ? L"SNAP" : L"DOCK";
 	renderer::draw_text(vec2(Preview.center().x, LabelTop), LabelSize, text_align::center,
-		Half ? L"DOCK" : L"SNAP", WithAlpha(Theme.Text, Alpha));
+		Label, WithAlpha(Theme.Text, Alpha));
 }
 
 void UiShell::DrawDebugOverlay()
@@ -1955,7 +2901,6 @@ void UiShell::DrawDebugOverlay()
 		{
 			renderer::draw_filled_rect(Tab.Bounds, WithAlpha(SurfaceTint, 0.16f));
 			renderer::draw_rect(Tab.Bounds, 1.f * Scale, WithAlpha(SurfaceTint, 0.9f));
-			renderer::draw_rect(Tab.Close, 1.f * Scale, WithAlpha(HitTint, 0.8f));
 			renderer::draw_filled_circle(Tab.Bounds.center(), 2.f * Scale, HitTint);
 		}
 
@@ -1988,9 +2933,15 @@ void UiShell::DrawDebugOverlay()
 		}
 
 		int Z = -1;
-		for (size_t Order = 0; Order < Workspace.FloatingOrder.size(); Order++)
+		for (size_t Order = 0; Order < Workspace.WindowOrder.size(); Order++)
 		{
-			if (Workspace.FloatingOrder[Order] == static_cast<int>(Index))
+			const int Ref = Workspace.WindowOrder[Order];
+			if (IsContainerWindow(Ref))
+			{
+				if (Item.Container == ContainerFromWindowRef(Ref))
+					Z = static_cast<int>(Order);
+			}
+			else if (Ref == static_cast<int>(Index))
 				Z = static_cast<int>(Order);
 		}
 
@@ -2098,7 +3049,7 @@ void UiShell::DrawDebugOverlay()
 	renderer::draw_text_f(vec2(StatusBar.left + 6.f * Scale, StatusBar.top + 18.f * Scale), FontSize, text_align::left, Theme.Muted,
 		L"drag %d started %d target G%d zone %s edge %d root %d  floats %zu  groups %d",
 		Drag.Kind, Drag.Started ? 1 : 0, Drag.Target, ZoneName(Drag.Zone), Drag.EdgeActive ? 1 : 0, Drag.RootDrop ? 1 : 0,
-		Workspace.FloatingOrder.size(), ActiveGroups);
+		Workspace.WindowOrder.size(), ActiveGroups);
 	renderer::draw_text_f(vec2(StatusBar.left + 6.f * Scale, StatusBar.top + 33.f * Scale), FontSize, text_align::left, Theme.Muted,
 		L"dock green  float amber  surface purple  hit pink  target/guide blue");
 	renderer::draw_text_f(vec2(StatusBar.left + 6.f * Scale, StatusBar.top + 48.f * Scale), FontSize, text_align::left, Theme.Muted,
@@ -2114,7 +3065,7 @@ void UiShell::UpdateMotion(float Delta)
 	const bool TargetValid = Drag.Target >= 0 && Drag.Target < static_cast<int>(Workspace.Groups.size()) &&
 		Workspace.Groups[Drag.Target].InUse;
 	const bool ZoneVisible = Drag.Started && !Drag.EdgeActive && TargetValid &&
-		!Workspace.Groups[Drag.Target].Floating && Drag.Zone != DockZone::None;
+		Drag.Zone != DockZone::None;
 	const bool GuideHint = Drag.Kind == 2 && TargetValid && !Workspace.Groups[Drag.Target].Floating;
 	const bool GuideVisible = Drag.Started && !Drag.EdgeActive &&
 		(Drag.RootDrop || (TargetValid && (Drag.Zone != DockZone::None || GuideHint)));
@@ -2388,53 +3339,6 @@ void UiShell::DrawSettings()
 	}
 }
 
-void UiShell::DrawContextMenu()
-{
-	const UiTheme& Theme = CurrentTheme();
-
-	renderer::draw_shadow(MenuRect, 18.f * Scale, Theme.Shadow);
-	renderer::draw_filled_rounded_rect(MenuRect, 8.f * Scale, Opaque(Theme.Menu));
-	renderer::draw_rounded_rect(MenuRect, 8.f * Scale, 1.f * Scale, Theme.MenuBorder);
-
-	const float ItemSize = UiBodyTextSize * Scale;
-
-	// The rule sits above the first destructive row, which is absent entirely for a fixed panel.
-	int FirstDestructive = -1;
-
-	for (int Index = 0; Index < TabMenuCount(); Index++)
-	{
-		if (TabMenuAction(Index) >= 3)
-		{
-			FirstDestructive = Index;
-			break;
-		}
-	}
-
-	if (FirstDestructive > 0)
-	{
-		const float SeparatorY = TabMenuItemRect(FirstDestructive).top - 3.5f * Scale;
-		renderer::draw_filled_rect(rect(MenuRect.left + 8.f * Scale, SeparatorY, MenuRect.right - 8.f * Scale, SeparatorY + Scale), Theme.MenuBorder);
-	}
-
-	for (int Index = 0; Index < TabMenuCount(); Index++)
-	{
-		const rect Row = TabMenuItemRect(Index);
-		const bool Hovered = MenuHover == Index;
-		const int Action = TabMenuAction(Index);
-
-		if (Hovered)
-			renderer::draw_filled_rounded_rect(Row, 5.f * Scale, Theme.MenuHover);
-
-		const bool Destructive = Action >= 3;
-		const color Tint = Theme.Text;
-		const color Danger = Theme.Danger;
-		const float Top = Row.center().y - renderer::line_height(ItemSize) * 0.5f;
-
-		renderer::draw_text(vec2(Row.left + 10.f * Scale, Top), ItemSize, text_align::left, TabMenuLabels[Action],
-			Destructive ? Danger : Tint);
-	}
-}
-
 void UiShell::DrawGear(vec2 Center, float Radius, color Tint)
 {
 	// The previous hand-drawn gear started its spokes inside the inner ring's band, so the two strokes
@@ -2553,33 +3457,40 @@ void UiShell::StartGroupDrag(int Group, vec2 Point)
 	Drag.StartBounds = Workspace.Groups[Group].Bounds;
 }
 
+void UiShell::StartContainerDrag(int Container, vec2 Point)
+{
+	if (Container < 0 || Container >= static_cast<int>(Workspace.Containers.size()) || !Workspace.Containers[Container].InUse)
+		return;
+
+	Drag = DragInfo{};
+	Drag.Kind = 5;
+	Drag.Container = Container;
+	Drag.Origin = Point;
+	Drag.StartBounds = Workspace.Containers[Container].Bounds;
+}
+
 void UiShell::HandleGroupPress(int GroupIndex, vec2 Point, bool Floating)
 {
 	GroupItem& Item = Workspace.Groups[GroupIndex];
 	ActiveGroup = GroupIndex;
 
-	if (Floating)
+	const bool InContainer = Item.Container >= 0 && Item.Container < static_cast<int>(Workspace.Containers.size()) &&
+		Workspace.Containers[Item.Container].InUse;
+	const rect WindowBounds = InContainer ? Workspace.Containers[Item.Container].Bounds : Item.Bounds;
+
+	if (OverlayWindowed && Floating)
 	{
-		const int Edge = ResizeEdgeAt(Item.Bounds, Point);
-		if (Edge != 0)
+		if (PointInRect(OverlayGearRect(GroupIndex), Point))
 		{
+			SettingsOpen = !SettingsOpen;
 			Drag = DragInfo{};
-			Drag.Kind = 4;
-			Drag.Group = GroupIndex;
-			Drag.Edge = Edge;
-			Drag.Started = true;
-			Drag.Origin = Point;
-			Drag.StartBounds = Item.Bounds;
-			HoverCursor = EdgeCursor(Edge);
 			return;
 		}
-	}
 
-	for (const TabRect& Tab : Item.Tabs)
-	{
-		if (PointInRect(Tab.Close, Point))
+		if (PointInRect(OverlayRectsRect(GroupIndex), Point))
 		{
-			Workspace.ClosePanel(Tab.Panel);
+			DebugRects = !DebugRects;
+			Drag = DragInfo{};
 			return;
 		}
 	}
@@ -2601,14 +3512,38 @@ void UiShell::HandleGroupPress(int GroupIndex, vec2 Point, bool Floating)
 		if (PointInRect(Tab.Bounds, Point))
 		{
 			Workspace.ActivatePanel(GroupIndex, Tab.Panel);
-			StartTabDrag(GroupIndex, Tab.Panel, Point);
+			if (RulesForGroup(GroupIndex).Movable)
+				StartTabDrag(GroupIndex, Tab.Panel, Point);
+			return;
+		}
+	}
+
+	// Resize from the outer window edge, after the interactive header items so a tab or button
+	// that sits in the top few pixels is not swallowed by the resize band.
+	if (Floating || InContainer)
+	{
+		const int Edge = ResizeEdgeAt(WindowBounds, Point);
+		if (Edge != 0)
+		{
+			Drag = DragInfo{};
+			Drag.Kind = InContainer ? 6 : 4;
+			Drag.Group = InContainer ? -1 : GroupIndex;
+			Drag.Container = InContainer ? Item.Container : -1;
+			Drag.Edge = Edge;
+			Drag.Started = true;
+			Drag.Origin = Point;
+			Drag.StartBounds = WindowBounds;
+			HoverCursor = EdgeCursor(Edge);
 			return;
 		}
 	}
 
 	if (PointInRect(Item.Header, Point))
 	{
-		StartGroupDrag(GroupIndex, Point);
+		// Container panes are moved only by the parent header; their own header background is not
+		// a drag handle. Standalone windows keep the normal header drag.
+		if (!InContainer)
+			StartGroupDrag(GroupIndex, Point);
 		return;
 	}
 
@@ -2639,6 +3574,9 @@ void UiShell::UpdateDropTarget(vec2 Point, int IgnoreGroup)
 	const bool OverTabHeader = Drag.Kind == 1 && HoverGroup >= 0 && HoverGroup < static_cast<int>(Workspace.Groups.size()) &&
 		Point.y < Workspace.Groups[HoverGroup].Header.bottom;
 
+	// Screen-edge bands are the screen-space dock gesture. In windowed overlay mode a hit here
+	// snaps the floating window (or the torn-off tab) to that region; it never rebuilds a
+	// full-screen root dock. The normal shell still docks to its root tree.
 	if (!OverTabHeader)
 	{
 		const bool Left = Point.x >= WorkspaceRect.left - Margin && Point.x <= WorkspaceRect.left + Margin;
@@ -2674,13 +3612,18 @@ void UiShell::UpdateDropTarget(vec2 Point, int IgnoreGroup)
 		}
 	}
 
+	// Moving a whole container only uses the screen-edge snap; it is not a group dock drag.
+	if (Drag.Kind == 5)
+		return;
+
 	if (!PointInRect(WorkspaceRect, Point))
 		return;
 
 	const int Group = HoverGroup;
 	if (Group < 0)
 	{
-		if (Workspace.Root < 0 && PointInRect(RootDropRegion(), Point))
+		// Windowed overlay: empty space is a tear-off target, never a full-screen root dock.
+		if (!OverlayWindowed && Workspace.Root < 0 && PointInRect(RootDropRegion(), Point))
 			Drag.RootDrop = true;
 
 		return;
@@ -2691,14 +3634,30 @@ void UiShell::UpdateDropTarget(vec2 Point, int IgnoreGroup)
 
 	if (Drag.Kind == 2)
 	{
-		if (Workspace.Groups[Group].Floating)
+		if (Workspace.Groups[Group].Floating || Workspace.Groups[Group].Container >= 0)
 		{
-			if (Point.y >= Workspace.Groups[Group].Header.bottom)
+			if (Point.y < Workspace.Groups[Group].Header.bottom)
+			{
+				Drag.Target = Group;
+				Drag.Zone = DockZone::Center;
+				Drag.TabIndex = Workspace.InsertIndexAt(Group, Point.x);
 				return;
+			}
 
-			Drag.Target = Group;
-			Drag.Zone = DockZone::Center;
-			Drag.TabIndex = Workspace.InsertIndexAt(Group, Point.x);
+			// Body: tabs in the middle, split the window at the left/right/top/bottom edge zones.
+			// GuideZoneAt only covers the five small cells near the centre, so windows whose body
+			// is larger than that plate used to be undockable except as tabs.
+			DockZone BodyZone = Workspace.ZoneAt(Group, Point);
+			if (Guide != DockZone::None)
+				BodyZone = Guide;
+
+			if (BodyZone != DockZone::None)
+			{
+				Drag.Target = Group;
+				Drag.Zone = BodyZone;
+				Drag.TabIndex = Workspace.InsertIndexAt(Group, Point.x);
+			}
+
 			return;
 		}
 
@@ -2733,7 +3692,9 @@ void UiShell::UpdateDropTarget(vec2 Point, int IgnoreGroup)
 	if (Guide != DockZone::None)
 		Drag.Zone = Guide;
 
-	if (Workspace.Groups[Group].Floating)
+	// Dropping on a floating window's or pane's header docks as a tab; its body edges split it.
+	if ((Workspace.Groups[Group].Floating || Workspace.Groups[Group].Container >= 0) &&
+		Point.y < Workspace.Groups[Group].Header.bottom)
 		Drag.Zone = DockZone::Center;
 }
 
@@ -2770,6 +3731,48 @@ void UiShell::UpdateGroupDrag(vec2 Point)
 	Item.AnimRemaining = 0.f;
 
 	UpdateDropTarget(Point, Drag.Group);
+}
+
+void UiShell::UpdateContainerDrag(vec2 Point)
+{
+	if (Drag.Container < 0 || Drag.Container >= static_cast<int>(Workspace.Containers.size()) || !Workspace.Containers[Drag.Container].InUse)
+		return;
+
+	ContainerItem& Container = Workspace.Containers[Drag.Container];
+	const vec2 Offset = Drag.Origin - Drag.StartBounds.point();
+	Container.Bounds = rect(Point - Offset, Drag.StartBounds.size());
+	Container.TargetBounds = Container.Bounds;
+	Container.AnimRemaining = 0.f;
+
+	UpdateDropTarget(Point, -1);
+}
+
+void UiShell::ApplyContainerResize(vec2 Point)
+{
+	if (Drag.Container < 0 || Drag.Container >= static_cast<int>(Workspace.Containers.size()) || !Workspace.Containers[Drag.Container].InUse)
+		return;
+
+	const float MinWidth = 280.f * Scale;
+	const float MinHeight = 180.f * Scale;
+
+	float Left = Drag.StartBounds.left;
+	float Top = Drag.StartBounds.top;
+	float Right = Drag.StartBounds.right;
+	float Bottom = Drag.StartBounds.bottom;
+
+	if (Drag.Edge & 1)
+		Left = std::min(Point.x, Right - MinWidth);
+	if (Drag.Edge & 2)
+		Right = std::max(Point.x, Left + MinWidth);
+	if (Drag.Edge & 4)
+		Top = std::min(Point.y, Bottom - MinHeight);
+	if (Drag.Edge & 8)
+		Bottom = std::max(Point.y, Top + MinHeight);
+
+	ContainerItem& Container = Workspace.Containers[Drag.Container];
+	Container.Bounds = rect(Left, Top, Right, Bottom);
+	Container.TargetBounds = Container.Bounds;
+	Container.AnimRemaining = 0.f;
 }
 
 void UiShell::ApplyDividerDrag(vec2 Point)
@@ -2895,9 +3898,37 @@ void UiShell::UpdateHoverCursor(vec2 Point)
 	if (!MouseInside || SettingsOpen)
 		return;
 
-	for (size_t Index = Workspace.FloatingOrder.size(); Index > 0; Index--)
+	for (size_t Index = Workspace.WindowOrder.size(); Index > 0; Index--)
 	{
-		const int Group = Workspace.FloatingOrder[Index - 1];
+		const int Ref = Workspace.WindowOrder[Index - 1];
+
+		if (IsContainerWindow(Ref))
+		{
+			const int Container = ContainerFromWindowRef(Ref);
+			if (Container < 0 || Container >= static_cast<int>(Workspace.Containers.size()) || !Workspace.Containers[Container].InUse)
+				continue;
+
+			const ContainerItem& Item = Workspace.Containers[Container];
+			if (!PointInRect(Item.Bounds, Point))
+				continue;
+
+			if (PointInRect(ContainerGearRect(Container), Point) || PointInRect(ContainerRectsRect(Container), Point))
+				return;
+
+			if (PointInRect(ContainerHeaderBounds(Item.Bounds, Scale), Point))
+			{
+				HoverCursor = 5;
+				return;
+			}
+
+			const int Edge = ResizeEdgeAt(Item.Bounds, Point);
+			if (Edge != 0)
+				HoverCursor = EdgeCursor(Edge);
+
+			return;
+		}
+
+		const int Group = Ref;
 		if (Group < 0 || Group >= static_cast<int>(Workspace.Groups.size()) || !Workspace.Groups[Group].InUse)
 			continue;
 
@@ -2910,23 +3941,9 @@ void UiShell::UpdateHoverCursor(vec2 Point)
 
 		return;
 	}
-
 	const int Divider = Workspace.DividerAt(Point);
 	if (Divider >= 0 && Divider < static_cast<int>(Workspace.Nodes.size()))
 		HoverCursor = Workspace.Nodes[Divider].Horizontal ? 1 : 2;
-	else
-	{
-		// A list column boundary drags horizontally, so the pointer says so before the press.
-		const int Group = Workspace.GroupAt(Point);
-
-		if (Group >= 0 && PointInRect(GroupContentBounds(Group), Point))
-		{
-			PanelContent* Content = ActiveContent(Group);
-
-			if (Content && Content->ColumnBoundaryAt(Point))
-				HoverCursor = 1;
-		}
-	}
 }
 
 void UiShell::OnMouseMove(vec2 Point)
@@ -2936,6 +3953,12 @@ void UiShell::OnMouseMove(vec2 Point)
 
 	if (!Ready)
 		return;
+
+	if (SearchDragging)
+	{
+		SearchCaret = SearchCaretAt(ActiveGroup, Point);
+		return;
+	}
 
 	if (ContentDragPanel >= 0 && ContentDragKind != 0)
 	{
@@ -2981,15 +4004,9 @@ void UiShell::OnMouseMove(vec2 Point)
 		return;
 	}
 
-	if (MenuOpen)
-	{
-		MenuHover = TabMenuHit(Point);
-		return;
-	}
-
 	if (Drag.Kind != 0)
 	{
-		if ((Drag.Kind == 1 || Drag.Kind == 2) && !Drag.Started)
+		if ((Drag.Kind == 1 || Drag.Kind == 2 || Drag.Kind == 5) && !Drag.Started)
 		{
 			if ((Point - Drag.Origin).length() > 4.f * Scale)
 				Drag.Started = true;
@@ -3016,6 +4033,15 @@ void UiShell::OnMouseMove(vec2 Point)
 			{
 				ApplyFloatResize(Point);
 			}
+			else if (Drag.Kind == 5)
+			{
+				UpdateContainerDrag(Point);
+				HoverCursor = 5;
+			}
+			else if (Drag.Kind == 6)
+			{
+				ApplyContainerResize(Point);
+			}
 		}
 
 		return;
@@ -3032,36 +4058,69 @@ void UiShell::OnMouseDown(vec2 Point)
 	if (!Ready)
 		return;
 
+	if (OverlayWindowed && SearchEnabled)
+	{
+		// Topmost group first so a search field on a raised window wins over the one below it.
+		for (int Index = static_cast<int>(DrawOrder.size()) - 1; Index >= 0; Index--)
+		{
+			const int Group = DrawOrder[static_cast<size_t>(Index)];
+			const rect Field = SearchRect(Group);
+
+			if (Field.width() <= 0.f || !PointInRect(Field, Point))
+				continue;
+
+			const bool Shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+			const bool WasFocused = SearchFocused && ActiveGroup == Group;
+			const int OldAnchor = SearchAnchor;
+
+			ActiveGroup = Group;
+			BeginSearchEdit();
+			SearchCaret = SearchCaretAt(Group, Point);
+			SearchAnchor = Shift && WasFocused && OldAnchor >= 0 ? OldAnchor : SearchCaret;
+			SearchDragging = true;
+			return;
+		}
+
+		if (SearchFocused)
+		{
+			const int Hit = SearchHitAt(Point);
+
+			if (Hit >= 0)
+			{
+				JumpToSearchHit(Hit);
+				return;
+			}
+
+			if (SearchPopupOpen() && PointInRect(SearchPopupRect(), Point))
+				return;
+
+			SearchFocused = false;
+			SearchQuery.clear();
+			SearchCaret = 0;
+			SearchAnchor = -1;
+			SearchDragging = false;
+			SearchResults.clear();
+		}
+	}
+
 	ClearContentFocus();
 	TooltipDismissed = true;
 
-	if (PointInRect(WindowClose, Point))
+	if (!OverlayWindowed && PointInRect(WindowClose, Point))
 	{
 		DestroyWindow(Window);
 		return;
 	}
 
-	if (PointInRect(WindowMin, Point))
+	if (!OverlayWindowed && PointInRect(WindowMin, Point))
 	{
 		ShowWindow(Window, SW_MINIMIZE);
 		return;
 	}
 
-	if (PointInRect(WindowMax, Point))
+	if (!OverlayWindowed && PointInRect(WindowMax, Point))
 	{
 		ShowWindow(Window, IsZoomed(Window) ? SW_RESTORE : SW_MAXIMIZE);
-		return;
-	}
-
-	if (MenuOpen)
-	{
-		const int Action = TabMenuHit(Point);
-		MenuOpen = false;
-		MenuHover = -1;
-
-		if (Action >= 0)
-			ExecuteTabMenu(TabMenuAction(Action));
-
 		return;
 	}
 
@@ -3156,9 +4215,7 @@ void UiShell::OnMouseDown(vec2 Point)
 			if (!PointInRect(ThemeRows[Index], Point))
 				continue;
 
-			ThemeIndex = static_cast<int>(Index);
-			ThemeBase = UiThemes()[static_cast<size_t>(ThemeIndex)];
-			ApplyGlass();
+			SetTheme(static_cast<int>(Index));
 			return;
 		}
 
@@ -3180,10 +4237,7 @@ void UiShell::OnMouseDown(vec2 Point)
 	if (HandleContentOverlay(Point))
 		return;
 
-	if (RenamingPanel >= 0)
-		CommitRename();
-
-	if (PointInRect(SettingsButton, Point))
+	if (!OverlayWindowed && PointInRect(SettingsButton, Point))
 	{
 		SettingsOpen = true;
 		Drag = DragInfo{};
@@ -3205,9 +4259,81 @@ void UiShell::OnMouseDown(vec2 Point)
 		return;
 	}
 
-	for (size_t Index = Workspace.FloatingOrder.size(); Index > 0; Index--)
+	for (size_t Index = Workspace.WindowOrder.size(); Index > 0; Index--)
 	{
-		const int Group = Workspace.FloatingOrder[Index - 1];
+		const int Ref = Workspace.WindowOrder[Index - 1];
+
+		if (IsContainerWindow(Ref))
+		{
+			const int Container = ContainerFromWindowRef(Ref);
+			if (Container < 0 || Container >= static_cast<int>(Workspace.Containers.size()) || !Workspace.Containers[Container].InUse)
+				continue;
+
+			const ContainerItem& Item = Workspace.Containers[Container];
+			if (!PointInRect(Item.Bounds, Point))
+				continue;
+
+			int Child = -1;
+			for (size_t GroupIndex = 0; GroupIndex < Workspace.Groups.size(); GroupIndex++)
+			{
+				const GroupItem& Pane = Workspace.Groups[GroupIndex];
+				if (Pane.InUse && Pane.Container == Container && PointInRect(Pane.Bounds, Point))
+				{
+					Child = static_cast<int>(GroupIndex);
+					break;
+				}
+			}
+
+			Workspace.MoveContainerToFront(Container);
+
+			if (OverlayWindowed)
+			{
+				if (PointInRect(ContainerGearRect(Container), Point))
+				{
+					SettingsOpen = !SettingsOpen;
+					Drag = DragInfo{};
+					return;
+				}
+
+				if (PointInRect(ContainerRectsRect(Container), Point))
+				{
+					DebugRects = !DebugRects;
+					Drag = DragInfo{};
+					return;
+				}
+			}
+
+			if (PointInRect(ContainerHeaderBounds(Item.Bounds, Scale), Point))
+			{
+				StartContainerDrag(Container, Point);
+				return;
+			}
+
+			if (Child >= 0)
+			{
+				HandleGroupPress(Child, Point, true);
+				return;
+			}
+
+			const int Edge = ResizeEdgeAt(Item.Bounds, Point);
+			if (Edge != 0)
+			{
+				Drag = DragInfo{};
+				Drag.Kind = 6;
+				Drag.Container = Container;
+				Drag.Edge = Edge;
+				Drag.Started = true;
+				Drag.Origin = Point;
+				Drag.StartBounds = Item.Bounds;
+				HoverCursor = EdgeCursor(Edge);
+				return;
+			}
+
+			// Click landed on the container frame/gap; divider hit testing runs next.
+			break;
+		}
+
+		const int Group = Ref;
 		if (Group < 0 || Group >= static_cast<int>(Workspace.Groups.size()) || !Workspace.Groups[Group].InUse)
 			continue;
 
@@ -3244,6 +4370,7 @@ void UiShell::OnMouseDown(vec2 Point)
 void UiShell::OnMouseUp(vec2 Point)
 {
 	Mouse = Point;
+	SearchDragging = false;
 	DraggingGlass = false;
 	DraggingSurface = false;
 	DraggingPickerSv = false;
@@ -3262,11 +4389,26 @@ void UiShell::OnMouseUp(vec2 Point)
 		ContentDragKind = 0;
 	}
 
-	if (Drag.Kind == 1 && Drag.Started)
+	if (Drag.Kind == 5)
+	{
+		if (Drag.Started && Drag.EdgeActive && Drag.EdgeZone != DockZone::None)
+			Workspace.AnimateContainerTo(Drag.Container, Drag.EdgeRect);
+	}
+	else if (Drag.Kind == 6)
+	{
+		// Resize already applied while dragging.
+	}
+	else if (Drag.Kind == 1 && Drag.Started)
 	{
 		if (Drag.EdgeActive && Drag.EdgeZone != DockZone::None)
 		{
-			if (Drag.EdgeZone == DockZone::Left || Drag.EdgeZone == DockZone::Right ||
+			if (OverlayWindowed)
+			{
+				// Screen-space dock: a torn-off tab becomes a floating window occupying that
+				// screen region. No root dock group is created.
+				TearOffPanel(Drag.Panel, Point, Drag.EdgeRect);
+			}
+			else if (Drag.EdgeZone == DockZone::Left || Drag.EdgeZone == DockZone::Right ||
 				Drag.EdgeZone == DockZone::Top || Drag.EdgeZone == DockZone::Bottom)
 				Workspace.DockPanelToEdge(Drag.Panel, Drag.EdgeZone, WorkspaceRect);
 			else
@@ -3284,7 +4426,18 @@ void UiShell::OnMouseUp(vec2 Point)
 	{
 		if (Drag.EdgeActive && Drag.EdgeZone != DockZone::None)
 		{
-			if (Drag.EdgeZone == DockZone::Left || Drag.EdgeZone == DockZone::Right ||
+			if (OverlayWindowed)
+			{
+				if (Drag.Group >= 0 && Drag.Group < static_cast<int>(Workspace.Groups.size()) && Workspace.Groups[Drag.Group].InUse)
+				{
+					if (!Workspace.Groups[Drag.Group].Floating)
+						Workspace.DetachGroup(Drag.Group);
+
+					Workspace.MoveGroupToFront(Drag.Group);
+					Workspace.AnimateGroupTo(Drag.Group, Drag.EdgeRect);
+				}
+			}
+			else if (Drag.EdgeZone == DockZone::Left || Drag.EdgeZone == DockZone::Right ||
 				Drag.EdgeZone == DockZone::Top || Drag.EdgeZone == DockZone::Bottom)
 			{
 				Workspace.DockGroupToEdge(Drag.Group, Drag.EdgeZone, WorkspaceRect);
@@ -3362,12 +4515,167 @@ void UiShell::OnMouseWheel(float Delta, vec2 Point, bool Horizontal)
 void UiShell::OnMouseLeave()
 {
 	MouseInside = false;
-	MenuHover = -1;
 	UpdateHoverCursor(Mouse);
 }
 
 void UiShell::OnKeyDown(int Key)
 {
+	if (OverlayWindowed && SearchEnabled)
+	{
+		const bool Control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+		const bool Shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+
+		if (Control && (Key == 'K' || Key == 'k'))
+		{
+			FocusSearch();
+			return;
+		}
+
+		if (SearchFocused)
+		{
+			const int Length = static_cast<int>(SearchQuery.size());
+			SearchCaret = std::clamp(SearchCaret, 0, Length);
+
+			if (Control)
+			{
+				switch (Key)
+				{
+				case 'A':
+					SearchAnchor = 0;
+					SearchCaret = Length;
+					return;
+				case 'C':
+					WriteShellClipboard(SearchAnchor >= 0 ? SearchSelected() : SearchQuery);
+					return;
+				case 'X':
+				{
+					if (SearchAnchor < 0)
+						return;
+
+					WriteShellClipboard(SearchSelected());
+					SearchEraseSelection();
+					RefreshSearch();
+					return;
+				}
+				case 'V':
+					SearchInsert(ReadShellClipboard());
+					return;
+				default:
+					break;
+				}
+			}
+
+			switch (Key)
+			{
+			case VK_ESCAPE:
+				SearchFocused = false;
+				SearchQuery.clear();
+				SearchCaret = 0;
+				SearchAnchor = -1;
+				SearchResults.clear();
+				return;
+			case VK_RETURN:
+				if (!SearchResults.empty())
+					JumpToSearchHit(SearchSelection);
+				return;
+			case VK_UP:
+				if (!SearchResults.empty())
+					SearchSelection = (SearchSelection + static_cast<int>(SearchResults.size()) - 1) % static_cast<int>(SearchResults.size());
+				return;
+			case VK_DOWN:
+				if (!SearchResults.empty())
+					SearchSelection = (SearchSelection + 1) % static_cast<int>(SearchResults.size());
+				return;
+			case VK_LEFT:
+				if (Shift)
+				{
+					if (SearchAnchor < 0)
+						SearchAnchor = SearchCaret;
+
+					SearchCaret = std::max(0, SearchCaret - 1);
+				}
+				else if (SearchAnchor >= 0)
+				{
+					SearchCaret = std::min(SearchAnchor, SearchCaret);
+					SearchAnchor = -1;
+				}
+				else
+				{
+					SearchCaret = std::max(0, SearchCaret - 1);
+				}
+
+				return;
+			case VK_RIGHT:
+				if (Shift)
+				{
+					if (SearchAnchor < 0)
+						SearchAnchor = SearchCaret;
+
+					SearchCaret = std::min(Length, SearchCaret + 1);
+				}
+				else if (SearchAnchor >= 0)
+				{
+					SearchCaret = std::max(SearchAnchor, SearchCaret);
+					SearchAnchor = -1;
+				}
+				else
+				{
+					SearchCaret = std::min(Length, SearchCaret + 1);
+				}
+
+				return;
+			case VK_HOME:
+				if (Shift && SearchAnchor < 0)
+					SearchAnchor = SearchCaret;
+
+				SearchCaret = 0;
+
+				if (!Shift)
+					SearchAnchor = -1;
+
+				return;
+			case VK_END:
+				if (Shift && SearchAnchor < 0)
+					SearchAnchor = SearchCaret;
+
+				SearchCaret = Length;
+
+				if (!Shift)
+					SearchAnchor = -1;
+
+				return;
+			case VK_BACK:
+				if (SearchAnchor >= 0)
+				{
+					SearchEraseSelection();
+				}
+				else if (SearchCaret > 0)
+				{
+					SearchQuery.erase(static_cast<size_t>(SearchCaret - 1), 1);
+					SearchCaret--;
+				}
+
+				RefreshSearch();
+				return;
+			case VK_DELETE:
+				if (SearchAnchor >= 0)
+				{
+					SearchEraseSelection();
+				}
+				else if (SearchCaret < Length)
+				{
+					SearchQuery.erase(static_cast<size_t>(SearchCaret), 1);
+				}
+
+				RefreshSearch();
+				return;
+			default:
+				// Character keys arrive through OnChar; swallow the rest so content never sees them.
+				return;
+			}
+		}
+	}
+
 	if (FocusedPanel >= 0)
 	{
 		PanelContent* Content = ContentForPanel(FocusedPanel);
@@ -3380,22 +4688,6 @@ void UiShell::OnKeyDown(int Key)
 			if (!Content->HasFocus())
 				FocusedPanel = -1;
 
-			return;
-		}
-	}
-
-	if (RenamingPanel >= 0)
-	{
-		if (Key == VK_RETURN)
-		{
-			CommitRename();
-			return;
-		}
-
-		if (Key == VK_ESCAPE)
-		{
-			RenamingPanel = -1;
-			RenameText.clear();
 			return;
 		}
 	}
@@ -3419,13 +4711,26 @@ void UiShell::OnKeyDown(int Key)
 		}
 
 		PickerOpen = false;
-		MenuOpen = false;
 		SettingsOpen = false;
 	}
 }
 
 void UiShell::OnChar(wchar_t Char)
 {
+	if (SearchFocused)
+	{
+		if (Char >= 32 && Char != 127 && SearchQuery.size() < 40)
+			SearchInsert(std::wstring(1, Char));
+
+		return;
+	}
+
+	if (OverlayWindowed && SearchEnabled && Char == L'/' && FocusedPanel < 0)
+	{
+		FocusSearch();
+		return;
+	}
+
 	if (FocusedPanel >= 0)
 	{
 		PanelContent* Content = ContentForPanel(FocusedPanel);
@@ -3442,52 +4747,6 @@ void UiShell::OnChar(wchar_t Char)
 			return;
 		}
 	}
-
-	if (RenamingPanel < 0)
-		return;
-
-	CaretTimer = 0.f;
-	CaretVisible = true;
-
-	if (Char == L'\b')
-	{
-		if (RenameReplace)
-		{
-			RenameText.clear();
-			RenameReplace = false;
-			return;
-		}
-
-		if (!RenameText.empty())
-			RenameText.pop_back();
-
-		return;
-	}
-
-	if (Char == L'\r')
-	{
-		CommitRename();
-		return;
-	}
-
-	if (Char == 27)
-	{
-		RenamingPanel = -1;
-		RenameText.clear();
-		return;
-	}
-
-	if (Char < 32)
-		return;
-
-	if (RenameReplace)
-	{
-		RenameText.clear();
-		RenameReplace = false;
-	}
-
-	if (RenameText.size() < 48)
-		RenameText.push_back(Char);
 }
 
 void UiShell::OnRightMouseDown(vec2 Point)
@@ -3505,11 +4764,6 @@ void UiShell::OnRightMouseDown(vec2 Point)
 		return;
 	}
 
-	if (RenamingPanel >= 0)
-		CommitRename();
-
-	MenuOpen = false;
-	MenuHover = -1;
 	TooltipDismissed = true;
 
 	if (OpenDropPanel >= 0)
@@ -3525,17 +4779,6 @@ void UiShell::OnRightMouseDown(vec2 Point)
 	if (Group < 0)
 		return;
 
-	const GroupItem& Item = Workspace.Groups[Group];
-
-	for (const TabRect& Tab : Item.Tabs)
-	{
-		if (PointInRect(Tab.Bounds, Point))
-		{
-			OpenTabMenu(Group, Tab.Panel, Point);
-			return;
-		}
-	}
-
 	if (PointInRect(GroupContentBounds(Group), Point))
 	{
 		PanelContent* Content = ActiveContent(Group);
@@ -3544,196 +4787,6 @@ void UiShell::OnRightMouseDown(vec2 Point)
 		{
 			ActiveGroup = Group;
 			FocusedPanel = ActivePanel(Group);
-		}
-	}
-}
-
-int UiShell::TabMenuCount() const
-{
-	return static_cast<int>(TabMenuItems.size());
-}
-
-int UiShell::TabMenuAction(int Index) const
-{
-	if (Index < 0 || Index >= static_cast<int>(TabMenuItems.size()))
-		return -1;
-
-	return TabMenuItems[static_cast<size_t>(Index)];
-}
-
-rect UiShell::TabMenuItemRect(int Index) const
-{
-	const float ItemHeight = 30.f * Scale;
-	const float Pad = 6.f * Scale;
-	const float Separator = 7.f * Scale;
-	float Top = MenuRect.top + Pad + static_cast<float>(Index) * ItemHeight;
-
-	if (TabMenuAction(Index) >= 3)
-		Top += Separator;
-
-	return rect(MenuRect.left + Pad, Top, MenuRect.right - Pad, Top + ItemHeight);
-}
-
-int UiShell::TabMenuHit(vec2 Point) const
-{
-	if (!MenuOpen)
-		return -1;
-
-	for (int Index = 0; Index < TabMenuCount(); Index++)
-	{
-		if (PointInRect(TabMenuItemRect(Index), Point))
-			return Index;
-	}
-
-	return -1;
-}
-
-void UiShell::OpenTabMenu(int Group, int Panel, vec2 Point)
-{
-	if (Group < 0 || Group >= static_cast<int>(Workspace.Groups.size()) || !Workspace.Groups[Group].InUse)
-		return;
-
-	// Rows follow the panel's flags: a panel that cannot be closed gets no close actions, and "Close
-	// others" only appears when another panel in the group could actually be closed.
-	TabMenuItems.clear();
-	TabMenuItems.push_back(0);
-	TabMenuItems.push_back(1);
-
-	if (PanelCreation)
-		TabMenuItems.push_back(2);
-
-	const bool Closable = Panel >= 0 && Panel < static_cast<int>(Workspace.Panels.size()) && Workspace.Panels[Panel].Closable;
-
-	if (Closable)
-		TabMenuItems.push_back(3);
-
-	bool OthersClosable = false;
-
-	for (int Other : Workspace.Groups[Group].Panels)
-	{
-		if (Other != Panel && Other >= 0 && Other < static_cast<int>(Workspace.Panels.size()) && Workspace.Panels[Other].Closable)
-			OthersClosable = true;
-	}
-
-	if (OthersClosable)
-		TabMenuItems.push_back(4);
-
-	const float ItemHeight = 30.f * Scale;
-	const float Pad = 6.f * Scale;
-	const float Separator = 7.f * Scale;
-	const float Width = 190.f * Scale;
-	const bool Destructive = std::find(TabMenuItems.begin(), TabMenuItems.end(), 3) != TabMenuItems.end() ||
-		std::find(TabMenuItems.begin(), TabMenuItems.end(), 4) != TabMenuItems.end();
-	const float Height = Pad * 2.f + ItemHeight * static_cast<float>(TabMenuCount()) + (Destructive ? Separator : 0.f);
-
-	const float Left = std::clamp(Point.x, 4.f * Scale, std::max(4.f * Scale, ClientSize.x - Width - 4.f * Scale));
-	const float Top = std::clamp(Point.y, 4.f * Scale, std::max(4.f * Scale, ClientSize.y - Height - 4.f * Scale));
-
-	MenuRect = rect(Left, Top, Left + Width, Top + Height);
-	MenuGroup = Group;
-	MenuPanel = Panel;
-	MenuOpen = true;
-	MenuHover = -1;
-
-	if (Workspace.Groups[Group].Floating)
-		Workspace.MoveGroupToFront(Group);
-
-	Workspace.ActivatePanel(Group, Panel);
-	ActiveGroup = Group;
-}
-
-void UiShell::ExecuteTabMenu(int Action)
-{
-	const int Panel = MenuPanel;
-	const int Group = MenuGroup;
-	MenuPanel = -1;
-	MenuGroup = -1;
-
-	if (Panel < 0 || Panel >= static_cast<int>(Workspace.Panels.size()) || !Workspace.Panels[Panel].Open)
-		return;
-
-	switch (Action)
-	{
-	case 0:
-		BeginRename(Panel);
-		break;
-	case 1:
-	{
-		if (Group >= 0 && Group < static_cast<int>(Workspace.Groups.size()) && Workspace.Groups[Group].InUse)
-		{
-			const rect Bounds = Workspace.Groups[Group].Bounds;
-			TearOffPanel(Panel, vec2(Bounds.left + 70.f * Scale, Bounds.top + 90.f * Scale), rect());
-		}
-		break;
-	}
-	case 2:
-		if (Group >= 0)
-			AddPanelToGroup(Group);
-		break;
-	case 3:
-		Workspace.ClosePanel(Panel);
-		break;
-	case 4:
-		CloseOtherPanels(Group, Panel);
-		break;
-	default:
-		break;
-	}
-}
-
-void UiShell::BeginRename(int Panel)
-{
-	if (Panel < 0 || Panel >= static_cast<int>(Workspace.Panels.size()) || !Workspace.Panels[Panel].Open)
-		return;
-
-	RenamingPanel = Panel;
-	RenameText = Workspace.Panels[Panel].Title;
-	RenameReplace = true;
-	CaretTimer = 0.f;
-	CaretVisible = true;
-
-	const int Group = Workspace.Panels[Panel].Group;
-	if (Group >= 0)
-	{
-		Workspace.ActivatePanel(Group, Panel);
-		ActiveGroup = Group;
-	}
-}
-
-void UiShell::CommitRename()
-{
-	if (RenamingPanel >= 0 && RenamingPanel < static_cast<int>(Workspace.Panels.size()) &&
-		Workspace.Panels[RenamingPanel].Open && !RenameText.empty())
-	{
-		Workspace.Panels[RenamingPanel].Title = RenameText;
-	}
-
-	RenamingPanel = -1;
-	RenameText.clear();
-}
-
-void UiShell::CloseOtherPanels(int Group, int KeepPanel)
-{
-	if (Group < 0 || Group >= static_cast<int>(Workspace.Groups.size()) || !Workspace.Groups[Group].InUse)
-		return;
-
-	std::vector<int> Others;
-	for (int Panel : Workspace.Groups[Group].Panels)
-	{
-		if (Panel != KeepPanel)
-			Others.push_back(Panel);
-	}
-
-	for (int Panel : Others)
-		Workspace.ClosePanel(Panel);
-
-	if (KeepPanel >= 0 && KeepPanel < static_cast<int>(Workspace.Panels.size()) && Workspace.Panels[KeepPanel].Open)
-	{
-		const int Current = Workspace.Panels[KeepPanel].Group;
-		if (Current >= 0)
-		{
-			Workspace.ActivatePanel(Current, KeepPanel);
-			ActiveGroup = Current;
 		}
 	}
 }
@@ -3760,6 +4813,10 @@ LPCWSTR UiShell::CursorName() const
 LRESULT UiShell::HitTest(vec2 Point) const
 {
 	if (!Window || ClientSize.x < 1.f || ClientSize.y < 1.f)
+		return HTCLIENT;
+
+	// The overlay's window is the game's; never advertise non-client resize/caption regions.
+	if (OverlayWindowed)
 		return HTCLIENT;
 
 	if (!IsZoomed(Window))

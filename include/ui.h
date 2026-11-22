@@ -6,9 +6,16 @@
 #include "framework.h"
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
+
+// Per-group tab rules: whether tabs can be dragged, reordered and torn off.
+struct UiTabRules
+{
+	bool Movable = true;
+};
 
 struct UiPanelInit
 {
@@ -19,8 +26,6 @@ struct UiPanelInit
 	rect FloatBounds;
 	// Fraction of the new split this panel's group occupies when it docks beside another group.
 	float Share = 0.5f;
-	// False hides the tab close button for this panel.
-	bool Closable = true;
 	// False creates the panel without making it the active tab (e.g. a sibling tab after the default).
 	bool Activate = true;
 	std::function<void(PanelContent&)> Build;
@@ -30,6 +35,20 @@ class UiShell
 {
 public:
 	void Initialize(HWND Window);
+	// In-hook overlay mode: the host owns the renderer (renderer::create_external), the window and
+	// the render target. The shell only lays out and draws; window chrome is reduced to a hide
+	// button, the app bar disappears and nothing is painted outside the floating group.
+	void InitializeExternal(HWND Window, float Scale, bool Windowed = false);
+	// Size of the surface the host is drawing into, in pixels. Call whenever it changes.
+	void SetExternalSize(float Width, float Height);
+	void SetOverlayCloseHandler(std::function<void()> Handler);
+	// Tab behaviour. Rules are keyed by group; the title overload resolves the panel's group.
+	void SetDefaultTabRules(const UiTabRules& Rules);
+	void SetPanelTabRules(const std::wstring& Title, const UiTabRules& Rules);
+	bool IsReady() const;
+	int FindPanelByTitle(const std::wstring& Title) const;
+	// Surface the shell is laying out against, in pixels (external size in overlay mode).
+	vec2 ClientArea() const;
 	void Frame();
 	void SetStartupLayout(std::vector<UiPanelInit> Panels);
 	void SetTitle(std::wstring Value);
@@ -39,6 +58,12 @@ public:
 	// False removes every "add panel" affordance: header "+" buttons, the New Panel app-bar button and
 	// the tab-menu entry. Existing panels keep their tab menus.
 	void SetPanelCreationEnabled(bool Enabled);
+	// Floating overlay chrome. Search adds a field to the active group's header (Ctrl+K or '/'),
+	// indexing every panel title and control label; picking a hit activates its panel and scrolls
+	// the owning control into view. Status/hint draw in the footer strip under the content.
+	void SetSearchEnabled(bool Enabled);
+	void SetStatusText(std::wstring Text);
+	void SetFooterHint(std::wstring Text);
 	// One custom action button in the app bar, drawn next to the settings button as icon + label.
 	void SetAppBarAction(UiIcon Icon, std::wstring Label, std::function<void()> OnClick);
 	// Swaps only the label (e.g. after picking a file); keeps the icon and callback.
@@ -61,6 +86,8 @@ public:
 	void OnCaptureLost();
 	LPCWSTR CursorName() const;
 	LRESULT HitTest(vec2 Point) const;
+	// Applies a palette from UiThemes(); used by the settings card and the standalone style playground.
+	void SetTheme(int Index);
 
 private:
 	struct DragInfo
@@ -68,6 +95,7 @@ private:
 		int Kind = 0;
 		int Panel = -1;
 		int Group = -1;
+		int Container = -1;
 		int Divider = -1;
 		int Edge = 0;
 		bool Started = false;
@@ -84,7 +112,7 @@ private:
 
 	void UpdateMetrics();
 	void EnsureStartup();
-	int CreatePanelWithContent(const std::wstring& Title, int Group, bool Activate, const std::function<void(PanelContent&)>& Build, bool Closable = true);
+	int CreatePanelWithContent(const std::wstring& Title, int Group, bool Activate, const std::function<void(PanelContent&)>& Build);
 	void EnsurePanelContent(int Panel, const std::function<void(PanelContent&)>& Build);
 	PanelContent* ContentForPanel(int Panel);
 	PanelContent* ActiveContent(int Group);
@@ -110,36 +138,32 @@ private:
 	void BuildGroupClips();
 	void DrawGroupText(int Group);
 	void DrawGroup(int Group);
-	void DrawDividers();
+	void DrawContainer(int Container);
+	void DrawDividers(int RootNode);
 	void DrawDragOverlay();
 	void DrawDebugOverlay();
 	void DrawDockGuide(int Group, float Alpha);
 	void DrawGuideIcon(rect Cell, DockZone Zone, color Tint);
 	void DrawEdgePreview(float Alpha);
 	void DrawSettings();
-	void DrawContextMenu();
-	void DrawRenameField(const TabRect& Tab, const UiTheme& Theme);
 	void DrawGear(vec2 Center, float Radius, color Tint);
 	void DrawCloseGlyph(rect Bounds, float GlyphSize, color Tint);
 	void DrawPlusGlyph(rect Bounds, float GlyphSize, color Tint);
 	void DrawGripGlyph(rect Bounds, color Tint);
 	void DrawTabStrip(int Group);
 	void DrawTabDropMarker(int Group);
+	UiTabRules RulesForGroup(int Group) const;
+	// Settings / debug toggles drawn inside a floating group's header in windowed overlay mode.
+	rect OverlayGearRect(int Group) const;
+	rect OverlayRectsRect(int Group) const;
+	rect ContainerGearRect(int Container) const;
+	rect ContainerRectsRect(int Container) const;
 	void ApplyGlass();
 	void ApplyBackdrop();
 	void OpenPicker(int Role);
 	void BuildPickerTextures();
 	void DrawColorPicker();
 	void UpdatePickerColor();
-	void OpenTabMenu(int Group, int Panel, vec2 Point);
-	void ExecuteTabMenu(int Action);
-	int TabMenuHit(vec2 Point) const;
-	int TabMenuCount() const;
-	int TabMenuAction(int Index) const;
-	rect TabMenuItemRect(int Index) const;
-	void BeginRename(int Panel);
-	void CommitRename();
-	void CloseOtherPanels(int Group, int KeepPanel);
 	void UpdateMotion(float Delta);
 	void ComputeGuideCells(rect Bounds, rect Cells[5]) const;
 	DockZone GuideZoneAt(vec2 Point, rect Bounds) const;
@@ -151,40 +175,84 @@ private:
 	void HandleGroupPress(int Group, vec2 Point, bool Floating);
 	void StartTabDrag(int Group, int Panel, vec2 Point);
 	void StartGroupDrag(int Group, vec2 Point);
+	void StartContainerDrag(int Container, vec2 Point);
 	void UpdateDropTarget(vec2 Point, int IgnoreGroup);
 	void UpdateGroupDrag(vec2 Point);
+	void UpdateContainerDrag(vec2 Point);
 	void ApplyDividerDrag(vec2 Point);
 	void ApplyFloatResize(vec2 Point);
+	void ApplyContainerResize(vec2 Point);
 	void TearOffPanel(int Panel, vec2 Point, rect Target = rect());
 	int ResizeEdgeAt(rect Bounds, vec2 Point) const;
 	int EdgeCursor(int Edge) const;
 	void UpdateHoverCursor(vec2 Point);
+	// Floating overlay search + footer.
+	struct SearchHit
+	{
+		int Panel = -1;
+		int Node = -1;
+		std::wstring Label;
+	};
+	rect SearchRect(int Group) const;
+	bool SearchPopupOpen() const;
+	rect SearchPopupRect() const;
+	void BuildSearchIndex();
+	void RefreshSearch();
+	void FocusSearch();
+	void BeginSearchEdit();
+	int SearchCaretAt(int Group, vec2 Point) const;
+	float SearchTextOffset(int Group) const;
+	void SearchInsert(const std::wstring& Text);
+	void SearchEraseSelection();
+	std::wstring SearchSelected() const;
+	int SearchHitAt(vec2 Point) const;
+	void JumpToSearchHit(int Index);
+	void DrawSearchField(int Group, const UiTheme& Theme);
+	void DrawSearchText(int Group, const UiTheme& Theme, const std::vector<rect>& Clips);
+	void DrawSearchPopup();
+	void DrawFooter(int Group, const UiTheme& Theme);
+	void DrawFooterText(int Group, const std::vector<rect>& Clips);
 
 	HWND Window = nullptr;
 	WorkspaceModel Workspace;
 	bool Ready = false;
+	bool Overlay = false;
+	bool OverlayWindowed = false;
+	float OverlayScale = 0.f;
+	vec2 ExternalSize = vec2(1.f, 1.f);
+	std::function<void()> OverlayClose;
+	UiTabRules DefaultTabRules;
+	std::map<int, UiTabRules> GroupTabRules;
 	bool MouseInside = false;
 	bool SettingsOpen = false;
 	bool DebugRects = false;
 	bool PanelCreation = true;
+	bool SearchEnabled = false;
+	bool SearchFocused = false;
+	bool SearchIndexBuilt = false;
+	std::wstring SearchQuery;
+	int SearchCaret = 0;
+	int SearchAnchor = -1;
+	bool SearchDragging = false;
+	std::wstring StatusText;
+	std::wstring FooterHint;
+	std::vector<SearchHit> SearchIndex;
+	std::vector<int> SearchResults;
+	int SearchSelection = 0;
+	int SearchFlashPanel = -1;
+	int SearchFlashNode = -1;
+	double SearchFlashUntil = 0.0;
+	float FpsAverage = 0.f;
 	UiIcon AppBarIcon = UiIcon::None;
 	std::wstring AppBarLabel;
 	std::function<void()> AppBarClick;
 	bool GlassMode = true;
 	bool DraggingGlass = false;
 	bool DraggingSurface = false;
-	bool MenuOpen = false;
 	bool PickerOpen = false;
 	bool DraggingPickerSv = false;
 	bool DraggingPickerHue = false;
-	bool RenameReplace = true;
 	int PickerRole = -1;
-	int MenuGroup = -1;
-	int MenuPanel = -1;
-	// Actions shown for the last opened tab menu (see TabMenuAction); built from the panel's flags.
-	std::vector<int> TabMenuItems;
-	int MenuHover = -1;
-	int RenamingPanel = -1;
 	int ThemeIndex = 0;
 	int ActiveGroup = -1;
 	int PanelCounter = 0;
@@ -209,8 +277,6 @@ private:
 	float PickerTextureHue = -1.f;
 	texture_id PickerSvTexture = 0;
 	texture_id PickerHueTexture = 0;
-	float CaretTimer = 0.f;
-	bool CaretVisible = true;
 	int ContentDragPanel = -1;
 	int ContentDragNode = -1;
 	int ContentDragKind = 0;
@@ -228,7 +294,6 @@ private:
 	bool InputCaretVisible = true;
 	UiTheme ThemeBase;
 	UiTheme Theme;
-	std::wstring RenameText;
 	std::wstring Title = L"Workspace";
 	std::function<void(PanelContent&)> DefaultBuild;
 	std::vector<std::unique_ptr<PanelContent>> PanelContents;
@@ -257,7 +322,6 @@ private:
 	rect PickerRect;
 	rect PickerSv;
 	rect PickerHueBar;
-	rect MenuRect;
 	std::vector<rect> ThemeRows;
 	std::vector<rect> ColorRows;
 	std::vector<int> DockedOrder;

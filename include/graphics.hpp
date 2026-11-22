@@ -240,6 +240,15 @@ struct renderer
 	static void destroy();
 	static void set_log_handler(log_handler handler);
 
+	// External (in-process hook) mode: draw into a caller-owned D3D11 device and render target
+	// (a game's swap-chain back buffer, for example) instead of creating a window, device and
+	// swap chain of our own. The host owns presentation and the target's lifetime; the renderer
+	// never clears the target, never presents, and never resizes anything. Call
+	// `set_external_target` before each `begin_scene`.
+	static bool create_external(ID3D11Device* device, ID3D11DeviceContext* context);
+	static void set_external_target(ID3D11RenderTargetView* target, uint32_t width, uint32_t height);
+	static bool external();
+
 	// Multisample anti-aliasing for the whole scene: geometry, images and text are rendered into a
 	// multisampled target and resolved before Present. `samples` is clamped to 1..8 and to what the
 	// device supports; 1 disables it (geometry then falls back to analytic edge coverage only).

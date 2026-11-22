@@ -20,8 +20,8 @@ namespace
 	constexpr float DropdownPad = 4.f;
 	constexpr int DropdownMaxRows = 8;
 	constexpr float CheckSize = 16.f;
-	constexpr float ToggleWidth = 32.f;
-	constexpr float ToggleHeight = 18.f;
+	constexpr float ToggleWidth = 40.f;
+	constexpr float ToggleHeight = 20.f;
 	constexpr float IndicatorGap = 8.f;
 	// Stroke width for outlines that are entirely curved (radio ring, toggle knob). A 1 px stroke on a
 	// circle lands on half-covered pixels; multisampling splits those into two faint columns per side
@@ -84,6 +84,75 @@ namespace
 	{
 		Value.a = 1.f;
 		return Value;
+	}
+
+	// Input selection is anchored by SelAnchor and grown by Caret. Normalising here keeps every
+	// caller (edit, delete, copy, paint) on the same pair.
+	void SelectionRange(const UiNode& Item, int& Start, int& End)
+	{
+		const int Length = static_cast<int>(Item.Text.size());
+		const int Caret = std::clamp(Item.Caret, 0, Length);
+		const int Anchor = Item.SelAnchor < 0 ? Caret : std::clamp(Item.SelAnchor, 0, Length);
+		Start = std::min(Anchor, Caret);
+		End = std::max(Anchor, Caret);
+	}
+
+	bool HasSelection(const UiNode& Item)
+	{
+		int Start = 0;
+		int End = 0;
+		SelectionRange(Item, Start, End);
+		return End > Start;
+	}
+
+	std::wstring ReadClipboardText()
+	{
+		std::wstring Result;
+
+		if (!OpenClipboard(GetActiveWindow()))
+			return Result;
+
+		if (HANDLE Data = GetClipboardData(CF_UNICODETEXT))
+		{
+			if (const wchar_t* Source = static_cast<const wchar_t*>(GlobalLock(Data)))
+			{
+				for (const wchar_t* Cursor = Source; *Cursor; Cursor++)
+					Result.push_back(*Cursor == L'\t' ? L' ' : *Cursor);
+
+				GlobalUnlock(Data);
+			}
+		}
+
+		CloseClipboard();
+		Result.erase(std::remove_if(Result.begin(), Result.end(), [](wchar_t Char) { return Char < 32; }), Result.end());
+		return Result;
+	}
+
+	void WriteClipboardText(const std::wstring& Value)
+	{
+		if (!OpenClipboard(GetActiveWindow()))
+			return;
+
+		EmptyClipboard();
+		const size_t Bytes = (Value.size() + 1) * sizeof(wchar_t);
+
+		if (HGLOBAL Memory = GlobalAlloc(GMEM_MOVEABLE, Bytes))
+		{
+			if (void* Target = GlobalLock(Memory))
+			{
+				std::memcpy(Target, Value.c_str(), Bytes);
+				GlobalUnlock(Memory);
+
+				if (!SetClipboardData(CF_UNICODETEXT, Memory))
+					GlobalFree(Memory);
+			}
+			else
+			{
+				GlobalFree(Memory);
+			}
+		}
+
+		CloseClipboard();
 	}
 
 	// Outline tone for unchecked indicators (checkbox, radio, toggle). Theme.Border is tuned for panel
@@ -156,11 +225,6 @@ namespace
 	bool MenuHasSeparator(const UiNode& Item, int Index)
 	{
 		return std::find(Item.MenuSeparators.begin(), Item.MenuSeparators.end(), Index) != Item.MenuSeparators.end();
-	}
-
-	bool ListRowDivider(const UiNode& Item, int Index)
-	{
-		return std::find(Item.RowDividers.begin(), Item.RowDividers.end(), Index) != Item.RowDividers.end();
 	}
 
 	bool MenuItemDisabled(const UiNode& Item, int Index)
@@ -887,149 +951,6 @@ int PanelContent::HexView(int Parent, const uint8_t* Data, size_t Size, bool ByR
 	return Id;
 }
 
-int PanelContent::ListBoxRowAt(const UiNode& Item, vec2 Point) const
-{
-	if (Item.Kind != UiNodeKind::ListBox || Point.x < Item.Bounds.left || Point.x >= Item.Bounds.right ||
-		Point.y < Item.Bounds.top || Point.y >= Item.Bounds.bottom)
-		return -1;
-
-	const float Local = Point.y - (Item.Bounds.top + ListPad * Scale) + Item.Scroll;
-	const int Row = static_cast<int>(std::floor(Local / ListRowHeight()));
-	return Local >= 0.f && Row >= 0 && Row < static_cast<int>(Item.Options.size()) ? Row : -1;
-}
-
-float PanelContent::ListBoxTextX(const UiNode& Item) const
-{
-	return Item.Bounds.left + ListPad * Scale + 8.f * Scale;
-}
-
-float PanelContent::ListBoxMeasure(const UiNode& Item, const wchar_t* Text, float Size) const
-{
-	const font_id Previous = renderer::font();
-	const bool Overridden = !Item.FontName.empty() && renderer::select_font(Item.FontName.c_str());
-	const float Width = renderer::measure_text(Text, Size).width();
-
-	if (Overridden)
-		renderer::set_font(Previous);
-
-	return Width;
-}
-
-float PanelContent::ListBoxCharWidth(const UiNode& Item) const
-{
-	// Ink extents stop short of the last advance, so a trailing sentinel makes this the true pen advance.
-	const float Size = 12.f * Scale;
-	const float Width = ListBoxMeasure(Item, L"0000000000|", Size) - ListBoxMeasure(Item, L"|", Size);
-	return Width > 0.f ? Width / 10.f : Size * 0.55f;
-}
-
-int PanelContent::ListBoxBoundaryAt(const UiNode& Item, vec2 Point) const
-{
-	if (Item.Kind != UiNodeKind::ListBox || Item.ListBoundaries.empty() ||
-		Point.y < Item.Bounds.top || Point.y >= Item.Bounds.bottom)
-		return -1;
-
-	const float CharWidth = ListBoxCharWidth(Item);
-	const float TextX = ListBoxTextX(Item);
-	const float Reach = 4.f * Scale;
-
-	for (int Index = 0; Index < static_cast<int>(Item.ListBoundaries.size()); Index++)
-	{
-		const float X = TextX + Item.ListBoundaries[static_cast<size_t>(Index)] * CharWidth;
-
-		if (Point.x >= X - Reach && Point.x <= X + Reach)
-			return Index;
-	}
-
-	return -1;
-}
-
-bool PanelContent::ColumnBoundaryAt(vec2 Point) const
-{
-	for (int Index = 0; Index < static_cast<int>(Nodes.size()); Index++)
-	{
-		if (Nodes[Index].Visible && PointVisible(Index, Point) && ListBoxBoundaryAt(Nodes[Index], Point) >= 0)
-			return true;
-	}
-
-	return false;
-}
-
-int PanelContent::ListBoxColumnAt(const UiNode& Item, int Row, float X) const
-{
-	if (Row < 0 || Row >= static_cast<int>(Item.Options.size()))
-		return 0;
-
-	// Rows are monospace in practice, but measuring the prefixes keeps the caret exact for any font.
-	const std::wstring& Text = Item.Options[static_cast<size_t>(Row)];
-	const float Font = 12.f * Scale;
-	const float LocalX = X - ListBoxTextX(Item);
-	std::wstring Prefix;
-	Prefix.reserve(Text.size());
-
-	int Best = 0;
-	float BestDistance = 1e9f;
-
-	for (int Index = 0; Index <= static_cast<int>(Text.size()); Index++)
-	{
-		Prefix.assign(Text, 0, static_cast<size_t>(Index));
-		const float Distance = std::fabs(ListBoxMeasure(Item, Prefix.c_str(), Font) - LocalX);
-
-		if (Distance < BestDistance)
-		{
-			BestDistance = Distance;
-			Best = Index;
-		}
-	}
-
-	return Best;
-}
-
-void PanelContent::ListBoxCharRange(const UiNode& Item, int Row, int& Low, int& High) const
-{
-	Low = 0;
-	High = 0;
-
-	if (Row < 0 || Row != Item.TextSelRow || Row >= static_cast<int>(Item.Options.size()))
-		return;
-
-	const int Length = static_cast<int>(Item.Options[static_cast<size_t>(Row)].size());
-	const int Anchor = std::clamp(Item.TextSelAnchor, 0, Length);
-	const int Caret = std::clamp(Item.TextSelCaret, 0, Length);
-	Low = std::min(Anchor, Caret);
-	High = std::max(Anchor, Caret);
-}
-
-bool PanelContent::ListBoxCopySelection(int Node) const
-{
-	if (!Valid(Node) || Nodes[Node].Kind != UiNodeKind::ListBox)
-		return false;
-
-	const UiNode& Item = Nodes[Node];
-	const int Row = Item.TextSelRow >= 0 ? Item.TextSelRow : Item.Selected;
-
-	if (Row < 0 || Row >= static_cast<int>(Item.Options.size()))
-		return false;
-
-	int Low = 0;
-	int High = 0;
-	ListBoxCharRange(Item, Row, Low, High);
-
-	const std::wstring& Text = Item.Options[static_cast<size_t>(Row)];
-
-	if (Low == High)
-	{
-		if (Text.empty())
-			return false;
-
-		CopyTextToClipboard(Text);
-		return true;
-	}
-
-	CopyTextToClipboard(Text.substr(static_cast<size_t>(Low), static_cast<size_t>(High - Low)));
-	return true;
-}
-
 int PanelContent::TableListRowAt(const UiNode& Item, vec2 Point) const
 {
 	if (Item.Kind != UiNodeKind::TableList || Item.RowHeight <= 0.f)
@@ -1525,10 +1446,6 @@ void PanelContent::AdoptViewState(const PanelContent& Previous)
 {
 	const size_t Count = std::min(Nodes.size(), Previous.Nodes.size());
 
-	// A column drag re-spaces the row, which rebuilds the panel mid gesture: the divider being dragged must
-	// stay the same one on the rebuilt list.
-	BoundaryIndex = Previous.BoundaryIndex;
-
 	for (size_t Index = 0; Index < Count; Index++)
 	{
 		UiNode& Item = Nodes[Index];
@@ -1548,40 +1465,6 @@ void PanelContent::AdoptViewState(const PanelContent& Previous)
 		{
 			Item.SelectedRow = Old.SelectedRow;
 			Item.SelectedColumn = Old.SelectedColumn;
-		}
-
-		// A rebuild triggered by the selection itself (clicking a row refreshes the panel) must not drop the
-		// characters the user dragged over, so the range follows the row when it still exists.
-		if (Item.Kind == UiNodeKind::ListBox && Old.TextSelRow >= 0 &&
-			Old.TextSelRow < static_cast<int>(Item.Options.size()))
-		{
-			Item.TextSelRow = Old.TextSelRow;
-			Item.TextSelAnchor = Old.TextSelAnchor;
-			Item.TextSelCaret = Old.TextSelCaret;
-		}
-
-		// Focus follows the same node through a rebuild, so a click that refreshes the panel does not leave the
-		// list thinking it is inactive (Ctrl+C on a fresh highlight depends on it).
-		if (Old.Focus)
-		{
-			Item.Focus = true;
-			Focused = static_cast<int>(Index);
-		}
-
-		// A row menu survives the rebuild it caused: opening it selects a row, and that selection is what
-		// refreshes the panel, so dropping the menu here would close it on its own first frame.
-		if (Old.MenuOpen && (Item.Kind == UiNodeKind::ListBox || Item.Kind == UiNodeKind::TableList))
-		{
-			if (Item.Kind == UiNodeKind::ListBox && Old.Selected >= 0 &&
-				Old.Selected < static_cast<int>(Item.Options.size()))
-				Item.Selected = Old.Selected;
-
-			Item.MenuOpen = true;
-			Item.MenuPoint = Old.MenuPoint;
-			Item.MenuHover = -1;
-
-			if (Item.OnMenuOpen)
-				Item.OnMenuOpen();
 		}
 	}
 }
@@ -1642,39 +1525,6 @@ bool PanelContent::OnRightMouseDown(vec2 Point)
 
 		ClearFocus();
 		Focused = Index;
-		OpenMenu(Index, Point);
-		return true;
-	}
-
-	// Lists: right-click selects the row under the pointer and opens the owner's menu for it.
-	for (int Index = 0; Index < static_cast<int>(Nodes.size()); Index++)
-	{
-		UiNode& Item = Nodes[Index];
-
-		if (Item.Kind != UiNodeKind::ListBox || !Item.Visible || !PointVisible(Index, Point))
-			continue;
-
-		const int Row = ListBoxRowAt(Item, Point);
-
-		if (Row < 0)
-			continue;
-
-		if (!Nodes[Index].OnMenuOpen)
-			continue;
-
-		ClearFocus();
-		Focused = Index;
-		Nodes[Index].Focus = true;
-		Nodes[Index].Selected = Row;
-
-		// Right-clicking a different row makes the old character selection meaningless; on the same row it
-		// stays, so the menu can copy exactly what the user dragged over.
-		if (Nodes[Index].TextSelRow >= 0 && Nodes[Index].TextSelRow != Row)
-			Nodes[Index].TextSelRow = -1;
-
-		if (Nodes[Index].OnSelect)
-			Nodes[Index].OnSelect(Row);
-
 		OpenMenu(Index, Point);
 		return true;
 	}
@@ -1782,6 +1632,35 @@ void PanelContent::SetVisible(int Node, bool Visible)
 
 	if (!Visible)
 		HideSubtree(Node);
+}
+
+void PanelContent::ScrollToNode(int Node)
+{
+	if (!Valid(Node))
+		return;
+
+	// Bounds come from the previous layout pass; the next LayoutFlow clamps the value we set here.
+	const float Margin = 10.f * Scale;
+
+	for (int Parent = Nodes[Node].Parent; Valid(Parent); Parent = Nodes[Parent].Parent)
+	{
+		UiNode& Scroll = Nodes[Parent];
+
+		if (!Scroll.Style.Scroll && !Scroll.Style.ScrollX)
+			continue;
+
+		const rect& Target = Nodes[Node].Bounds;
+
+		if (Scroll.Style.Scroll)
+			Scroll.Scroll = std::clamp(Target.top - Scroll.Bounds.top - Margin, 0.f, Scroll.ScrollMax);
+
+		if (Scroll.Style.ScrollX)
+		{
+			const float Left = Target.left - Scroll.Bounds.left - Margin;
+			const float Centred = Left - (Scroll.Bounds.width() - Target.width()) * 0.5f;
+			Scroll.ScrollX = std::clamp(Centred, 0.f, Scroll.ScrollMaxX);
+		}
+	}
 }
 
 void PanelContent::SetEnabled(int Node, bool Enabled)
@@ -1990,22 +1869,8 @@ void PanelContent::LayoutNode(int Node, rect Bounds)
 		return;
 	case UiNodeKind::ListBox:
 	{
-		const float Row = ListRowHeight();
-		const float Total = static_cast<float>(Item.Options.size()) * Row + ListPad * Scale * 2.f;
+		const float Total = static_cast<float>(Item.Options.size()) * ListRowHeight() + ListPad * Scale * 2.f;
 		Item.ScrollMax = std::max(0.f, Total - Bounds.height());
-
-		// Ensure-visible with one row of context: a row already on screen leaves the user's scroll alone.
-		if (Item.RevealRow >= 0 && Item.RevealRow < static_cast<int>(Item.Options.size()))
-		{
-			const float Top = ListPad * Scale + static_cast<float>(Item.RevealRow) * Row;
-
-			if (Top - Row < Item.Scroll)
-				Item.Scroll = Top - Row;
-			else if (Top + Row * 2.f > Item.Scroll + Bounds.height())
-				Item.Scroll = Top + Row * 2.f - Bounds.height();
-		}
-
-		Item.RevealRow = -1;
 		Item.Scroll = std::clamp(Item.Scroll, 0.f, Item.ScrollMax);
 		return;
 	}
@@ -2639,6 +2504,54 @@ float PanelContent::InputScroll(const UiNode& Item) const
 	return std::max(0.f, renderer::measure_text(Prefix.c_str(), Font).width() - Visible);
 }
 
+int PanelContent::InputCaretAt(const UiNode& Item, vec2 Point) const
+{
+	const float Font = Item.Style.FontSize * Scale;
+	const float Offset = InputScroll(Item);
+	const float LocalX = Point.x - (Item.Bounds.left + 8.f * Scale) + Offset;
+	int Best = 0;
+	float BestDistance = 1e9f;
+	std::wstring Prefix;
+	Prefix.reserve(Item.Text.size());
+
+	for (int Index = 0; Index <= static_cast<int>(Item.Text.size()); Index++)
+	{
+		Prefix.assign(Item.Text, 0, static_cast<size_t>(Index));
+		const float Distance = std::fabs(renderer::measure_text(Prefix.c_str(), Font).width() - LocalX);
+
+		if (Distance < BestDistance)
+		{
+			BestDistance = Distance;
+			Best = Index;
+		}
+	}
+
+	return Best;
+}
+
+void PanelContent::ClearInputSelection(UiNode& Item)
+{
+	Item.SelAnchor = -1;
+}
+
+void PanelContent::SelectAllInput(UiNode& Item)
+{
+	Item.Caret = static_cast<int>(Item.Text.size());
+	Item.SelAnchor = 0;
+}
+
+std::wstring PanelContent::CopyInputSelection(const UiNode& Item) const
+{
+	int Start = 0;
+	int End = 0;
+	SelectionRange(Item, Start, End);
+
+	if (End <= Start)
+		return std::wstring();
+
+	return Item.Text.substr(static_cast<size_t>(Start), static_cast<size_t>(End - Start));
+}
+
 float PanelContent::PopupScrollMax(const UiNode& Item, rect Popup) const
 {
 	const float Total = static_cast<float>(Item.Options.size()) * DropdownRow * Scale;
@@ -2806,6 +2719,17 @@ void PanelContent::NotifyEdit(int Node)
 
 void PanelContent::InsertText(UiNode& Item, const std::wstring& Value)
 {
+	// Typing or pasting over a selection replaces it, which is what every native edit control does.
+	if (HasSelection(Item))
+	{
+		int Start = 0;
+		int End = 0;
+		SelectionRange(Item, Start, End);
+		Item.Text.erase(static_cast<size_t>(Start), static_cast<size_t>(End - Start));
+		Item.Caret = Start;
+		Item.SelAnchor = -1;
+	}
+
 	const int Room = InputMaxLength - static_cast<int>(Item.Text.size());
 
 	if (Room <= 0 || Value.empty())
@@ -2814,6 +2738,7 @@ void PanelContent::InsertText(UiNode& Item, const std::wstring& Value)
 	const size_t Count = std::min(Value.size(), static_cast<size_t>(Room));
 	Item.Text.insert(static_cast<size_t>(Item.Caret), Value, 0, Count);
 	Item.Caret += static_cast<int>(Count);
+	Item.SelAnchor = -1;
 }
 
 void PanelContent::Activate(int Node)
@@ -2921,10 +2846,6 @@ bool PanelContent::OnMouseDown(vec2 Point, int& DragNode, int& DragKind)
 			HexEndEdit(Item, true);
 	}
 
-	// A press drops any list's character selection; the branch that handles this press starts its own.
-	for (UiNode& Item : Nodes)
-		Item.TextSelRow = -1;
-
 	// Hex dump: left press starts a selection in the column under the pointer; dragging extends it across
 	// rows. A double-click on a value or character starts editing it. A press on the dump's scrollbar
 	// belongs to the scrollbar even where the bar overlays the text column.
@@ -2953,15 +2874,11 @@ bool PanelContent::OnMouseDown(vec2 Point, int& DragNode, int& DragKind)
 		ClearFocus();
 		Focused = Index;
 		Item.MenuOpen = false;
-		Item.HexHoverTip = false;
 		Item.HexSelColumn = Column;
 		Item.HexSelAnchor = Address;
 		Item.HexSelStart = Address;
 		Item.HexSelEnd = std::min(Address + Width, Item.HexSpan);
 		Item.HexHasSelection = true;
-
-		if (Item.HexSelectionChanged)
-			Item.HexSelectionChanged(Item.HexSelStart, Item.HexSelEnd);
 
 		if (DoubleClick && Column != 0 && Item.HexWrite)
 		{
@@ -3087,24 +3004,6 @@ bool PanelContent::OnMouseDown(vec2 Point, int& DragNode, int& DragKind)
 
 	UiNode& Item = Nodes[Hit];
 
-	// A list column boundary is a drag handle: it takes the press before row selection or text selection,
-	// so the same gesture that re-spaces the row never starts a highlight.
-	if (Item.Kind == UiNodeKind::ListBox)
-	{
-		const int Boundary = ListBoxBoundaryAt(Item, Point);
-
-		if (Boundary >= 0)
-		{
-			ClearFocus();
-			Focused = Hit;
-			Item.Focus = true;
-			BoundaryIndex = Boundary;
-			DragNode = Hit;
-			DragKind = 8;
-			return true;
-		}
-	}
-
 	if (IsPressable(Item.Kind))
 	{
 		ClearFocus();
@@ -3129,31 +3028,29 @@ bool PanelContent::OnMouseDown(vec2 Point, int& DragNode, int& DragKind)
 		return true;
 	case UiNodeKind::Input:
 	{
-		const float Offset = Item.Focus ? InputScroll(Item) : 0.f;
+		const bool Shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+		const bool Extend = Shift && Item.Focus;
+		const int Anchor = Item.SelAnchor >= 0 ? Item.SelAnchor : Item.Caret;
+		const int Best = InputCaretAt(Item, Point);
+
 		ClearFocus();
 		Focused = Hit;
 		Item.Focus = true;
 
-		const float Font = Item.Style.FontSize * Scale;
-		const float LocalX = Point.x - (Item.Bounds.left + 8.f * Scale) + Offset;
-		std::wstring Prefix;
-		Prefix.reserve(Item.Text.size());
-		int Best = 0;
-		float BestDistance = 1e9f;
-
-		for (int Index = 0; Index <= static_cast<int>(Item.Text.size()); Index++)
+		if (Extend)
 		{
-			Prefix.assign(Item.Text, 0, static_cast<size_t>(Index));
-			const float Distance = std::fabs(renderer::measure_text(Prefix.c_str(), Font).width() - LocalX);
-
-			if (Distance < BestDistance)
-			{
-				BestDistance = Distance;
-				Best = Index;
-			}
+			Item.SelAnchor = Anchor;
+			Item.Caret = Best;
+		}
+		else
+		{
+			Item.SelAnchor = Best;
+			Item.Caret = Best;
 		}
 
-		Item.Caret = Best;
+		// Drag across the text keeps growing the selection from the anchor.
+		DragNode = Hit;
+		DragKind = 7;
 		return true;
 	}
 	case UiNodeKind::Dropdown:
@@ -3171,24 +3068,10 @@ bool PanelContent::OnMouseDown(vec2 Point, int& DragNode, int& DragKind)
 	case UiNodeKind::ListBox:
 	{
 		ClearFocus();
-		Focused = Hit;
-		Item.Focus = true;
 		const float Local = Point.y - (Item.Bounds.top + ListPad * Scale) + Item.Scroll;
 		const int Row = static_cast<int>(std::floor(Local / ListRowHeight()));
 
-		// A separator row is scenery: clicking it does not change the selection or start a drag.
-		if (Local < 0.f || Row < 0 || Row >= static_cast<int>(Item.Options.size()) || ListRowDivider(Item, Row))
-			return true;
-
-		// The press drops a character anchor too, so dragging selects part of the row; a plain click leaves
-		// an empty range and copies the whole row.
-		Item.TextSelRow = Row;
-		Item.TextSelAnchor = ListBoxColumnAt(Item, Row, Point.x);
-		Item.TextSelCaret = Item.TextSelAnchor;
-		DragNode = Hit;
-		DragKind = 7;
-
-		if (Row != Item.Selected)
+		if (Local >= 0.f && Row < static_cast<int>(Item.Options.size()) && Row != Item.Selected)
 		{
 			Item.Selected = Row;
 			Invoke(Item.OnSelect, Row);
@@ -3203,42 +3086,6 @@ bool PanelContent::OnMouseDown(vec2 Point, int& DragNode, int& DragKind)
 
 void PanelContent::OnMouseMove(vec2 Point, int DragNode, int DragKind)
 {
-	HoverPoint = Point;
-
-	// Hover-to-identify: one byte under the pointer for two seconds shows its address. Moving to another
-	// byte, leaving the dump, opening the menu or editing restarts the wait.
-	const uint64_t Now = GetTickCount64();
-
-	for (UiNode& Item : Nodes)
-	{
-		if (Item.Kind != UiNodeKind::HexView)
-			continue;
-
-		int Column = 1;
-		uint64_t Address = 0;
-		uint64_t Width = 1;
-		const bool Inside = !DragNode && !Item.MenuOpen && !Item.HexEditing && PointInRect(Item.Bounds, Point) &&
-			HexHit(Item, Point, Column, Address, Width);
-
-		if (!Inside)
-		{
-			Item.HexHoverTip = false;
-			Item.HexHoverAddress = ~0ull;
-			continue;
-		}
-
-		if (Item.HexHoverAddress != Address)
-		{
-			Item.HexHoverAddress = Address;
-			Item.HexHoverSince = Now;
-			Item.HexHoverTip = false;
-		}
-		else if (!Item.HexHoverTip && Now - Item.HexHoverSince >= 2000)
-		{
-			Item.HexHoverTip = true;
-		}
-	}
-
 	for (UiNode& Item : Nodes)
 	{
 		if (Item.MenuOpen)
@@ -3304,38 +3151,11 @@ void PanelContent::OnMouseMove(vec2 Point, int DragNode, int DragKind)
 			Item.HexSelStart = std::min(Item.HexSelAnchor, Address);
 			Item.HexSelEnd = std::min(std::max(Item.HexSelAnchor, Address) + Width, Item.HexSpan);
 			Item.HexHasSelection = true;
-
-			if (Item.HexSelectionChanged)
-				Item.HexSelectionChanged(Item.HexSelStart, Item.HexSelEnd);
 		}
 	}
-	else if (DragKind == 7 && Item.Kind == UiNodeKind::ListBox && Item.TextSelRow >= 0 &&
-		Item.TextSelRow < static_cast<int>(Item.Options.size()))
+	else if (DragKind == 7 && Item.Kind == UiNodeKind::Input)
 	{
-		const int Row = ListBoxRowAt(Item, Point);
-
-		if (Row == Item.TextSelRow)
-		{
-			Item.TextSelCaret = ListBoxColumnAt(Item, Row, Point.x);
-		}
-		else
-		{
-			// Dragged off the row: the caret clamps to the near end of the anchored row, so the range still
-			// grows in the direction the pointer went.
-			const float RowTop = Item.Bounds.top + ListPad * Scale +
-				static_cast<float>(Item.TextSelRow) * ListRowHeight() - Item.Scroll;
-			const bool Above = Point.y < RowTop;
-			Item.TextSelCaret = Above ? 0 : static_cast<int>(Item.Options[static_cast<size_t>(Item.TextSelRow)].size());
-		}
-	}
-	else if (DragKind == 8 && Item.Kind == UiNodeKind::ListBox && BoundaryIndex >= 0 && Item.OnBoundaryDrag)
-	{
-		// The pointer's absolute character column, not a delta: the owner places the divider there, so a
-		// clamped divider re-attaches to the pointer instead of jumping on the reverse move.
-		const float CharWidth = ListBoxCharWidth(Item);
-
-		if (CharWidth > 0.f)
-			Item.OnBoundaryDrag(BoundaryIndex, static_cast<int>(std::lround((Point.x - ListBoxTextX(Item)) / CharWidth)));
+		Item.Caret = InputCaretAt(Item, Point);
 	}
 }
 
@@ -3515,7 +3335,17 @@ bool PanelContent::OnChar(wchar_t Char)
 
 	if (Char == L'\b')
 	{
-		if (Item.Caret > 0)
+		if (HasSelection(Item))
+		{
+			int Start = 0;
+			int End = 0;
+			SelectionRange(Item, Start, End);
+			Item.Text.erase(static_cast<size_t>(Start), static_cast<size_t>(End - Start));
+			Item.Caret = Start;
+			Item.SelAnchor = -1;
+			NotifyEdit(Node);
+		}
+		else if (Item.Caret > 0)
 		{
 			Item.Text.erase(static_cast<size_t>(Item.Caret - 1), 1);
 			Item.Caret--;
@@ -3561,46 +3391,6 @@ bool PanelContent::OnKey(int Key)
 	{
 		CloseMenus();
 		return true;
-	}
-
-	if (Valid(Focused) && Nodes[Focused].Kind == UiNodeKind::ListBox)
-	{
-		UiNode& List = Nodes[Focused];
-		const bool Control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
-
-		if (Control && Key == 'C')
-		{
-			ListBoxCopySelection(Focused);
-			return true;
-		}
-
-		if (Control && Key == 'A')
-		{
-			// Select all of the current row: the whole operands line is what a copy then takes.
-			if (List.Selected >= 0 && List.Selected < static_cast<int>(List.Options.size()))
-			{
-				List.TextSelRow = List.Selected;
-				List.TextSelAnchor = 0;
-				List.TextSelCaret = static_cast<int>(List.Options[static_cast<size_t>(List.Selected)].size());
-				return true;
-			}
-		}
-	}
-
-	// A highlight outlives focus: a refresh rebuilds the panel, which clears the focused node. Ctrl+C then
-	// still copies whatever list shows a dragged range, so highlighting text is enough to copy it.
-	if ((GetKeyState(VK_CONTROL) & 0x8000) != 0 && Key == 'C' &&
-		(!Valid(Focused) || Nodes[Focused].Kind == UiNodeKind::ListBox))
-	{
-		for (int Node = 0; Node < static_cast<int>(Nodes.size()); Node++)
-		{
-			int Low = 0;
-			int High = 0;
-			ListBoxCharRange(Nodes[Node], Nodes[Node].TextSelRow, Low, High);
-
-			if (Low < High && ListBoxCopySelection(Node))
-				return true;
-		}
 	}
 
 	if (Valid(Focused) && Nodes[Focused].Kind == UiNodeKind::HexView)
@@ -3699,97 +3489,138 @@ bool PanelContent::OnKey(int Key)
 	UiNode& Item = Nodes[Node];
 	const int Length = static_cast<int>(Item.Text.size());
 	const bool Control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+	const bool Shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 	Item.Caret = std::clamp(Item.Caret, 0, Length);
+
+	if (Control)
+	{
+		switch (Key)
+		{
+		case 'A':
+			SelectAllInput(Item);
+			return true;
+		case 'C':
+			WriteClipboardText(HasSelection(Item) ? CopyInputSelection(Item) : Item.Text);
+			return true;
+		case 'X':
+		{
+			if (!HasSelection(Item))
+				return true;
+
+			int Start = 0;
+			int End = 0;
+			SelectionRange(Item, Start, End);
+			WriteClipboardText(Item.Text.substr(static_cast<size_t>(Start), static_cast<size_t>(End - Start)));
+			Item.Text.erase(static_cast<size_t>(Start), static_cast<size_t>(End - Start));
+			Item.Caret = Start;
+			Item.SelAnchor = -1;
+			NotifyEdit(Node);
+			return true;
+		}
+		case 'V':
+		{
+			const size_t Before = Item.Text.size();
+			InsertText(Item, ReadClipboardText());
+
+			if (Item.Text.size() != Before)
+				NotifyEdit(Node);
+
+			return true;
+		}
+		default:
+			break;
+		}
+	}
 
 	switch (Key)
 	{
 	case VK_LEFT:
-		Item.Caret = std::max(0, Item.Caret - 1);
+		if (Shift)
+		{
+			if (Item.SelAnchor < 0)
+				Item.SelAnchor = Item.Caret;
+
+			Item.Caret = std::max(0, Item.Caret - 1);
+		}
+		else if (HasSelection(Item))
+		{
+			int Start = 0;
+			int End = 0;
+			SelectionRange(Item, Start, End);
+			Item.Caret = Start;
+			Item.SelAnchor = -1;
+		}
+		else
+		{
+			Item.Caret = std::max(0, Item.Caret - 1);
+		}
+
 		return true;
 	case VK_RIGHT:
-		Item.Caret = std::min(Length, Item.Caret + 1);
+		if (Shift)
+		{
+			if (Item.SelAnchor < 0)
+				Item.SelAnchor = Item.Caret;
+
+			Item.Caret = std::min(Length, Item.Caret + 1);
+		}
+		else if (HasSelection(Item))
+		{
+			int Start = 0;
+			int End = 0;
+			SelectionRange(Item, Start, End);
+			Item.Caret = End;
+			Item.SelAnchor = -1;
+		}
+		else
+		{
+			Item.Caret = std::min(Length, Item.Caret + 1);
+		}
+
 		return true;
 	case VK_HOME:
+		if (Shift && Item.SelAnchor < 0)
+			Item.SelAnchor = Item.Caret;
+
 		Item.Caret = 0;
+
+		if (!Shift)
+			Item.SelAnchor = -1;
+
 		return true;
 	case VK_END:
+		if (Shift && Item.SelAnchor < 0)
+			Item.SelAnchor = Item.Caret;
+
 		Item.Caret = Length;
+
+		if (!Shift)
+			Item.SelAnchor = -1;
+
 		return true;
 	case VK_DELETE:
-		if (Item.Caret < Length)
+		if (HasSelection(Item))
+		{
+			int Start = 0;
+			int End = 0;
+			SelectionRange(Item, Start, End);
+			Item.Text.erase(static_cast<size_t>(Start), static_cast<size_t>(End - Start));
+			Item.Caret = Start;
+			Item.SelAnchor = -1;
+			NotifyEdit(Node);
+		}
+		else if (Item.Caret < Length)
 		{
 			Item.Text.erase(static_cast<size_t>(Item.Caret), 1);
 			NotifyEdit(Node);
 		}
+
 		return true;
 	case VK_RETURN:
 		return OnChar(L'\r');
 	case VK_ESCAPE:
 		ClearFocus();
 		return true;
-	case 'V':
-	{
-		if (!Control)
-			return false;
-
-		std::wstring Pasted;
-
-		if (OpenClipboard(GetActiveWindow()))
-		{
-			if (HANDLE Data = GetClipboardData(CF_UNICODETEXT))
-			{
-				if (const wchar_t* Source = static_cast<const wchar_t*>(GlobalLock(Data)))
-				{
-					for (const wchar_t* Cursor = Source; *Cursor; Cursor++)
-						Pasted.push_back(*Cursor == L'\t' ? L' ' : *Cursor);
-
-					GlobalUnlock(Data);
-				}
-			}
-
-			CloseClipboard();
-		}
-
-		Pasted.erase(std::remove_if(Pasted.begin(), Pasted.end(), [](wchar_t Char) { return Char < 32; }), Pasted.end());
-		const size_t Before = Item.Text.size();
-		InsertText(Item, Pasted);
-
-		if (Item.Text.size() != Before)
-			NotifyEdit(Node);
-
-		return true;
-	}
-	case 'C':
-	{
-		if (!Control)
-			return false;
-
-		if (OpenClipboard(GetActiveWindow()))
-		{
-			EmptyClipboard();
-			const size_t Bytes = (Item.Text.size() + 1) * sizeof(wchar_t);
-
-			if (HGLOBAL Memory = GlobalAlloc(GMEM_MOVEABLE, Bytes))
-			{
-				if (void* Target = GlobalLock(Memory))
-				{
-					std::memcpy(Target, Item.Text.c_str(), Bytes);
-					GlobalUnlock(Memory);
-
-					if (!SetClipboardData(CF_UNICODETEXT, Memory))
-						GlobalFree(Memory);
-				}
-				else
-				{
-					GlobalFree(Memory);
-				}
-			}
-
-			CloseClipboard();
-		}
-
-		return true;
-	}
 	default:
 		return false;
 	}
@@ -3798,7 +3629,10 @@ bool PanelContent::OnKey(int Key)
 void PanelContent::ClearFocus()
 {
 	if (Valid(Focused))
+	{
 		Nodes[Focused].Focus = false;
+		Nodes[Focused].SelAnchor = -1;
+	}
 
 	Focused = -1;
 }
@@ -3958,7 +3792,12 @@ void PanelContent::DrawShapesNode(int Node, const UiTheme& Theme, float ScaleVal
 			Background = Theme.TabHover;
 
 		renderer::draw_filled_rounded_rect(Item.Bounds, Radius, Tint(Background));
-		renderer::draw_rounded_rect(Item.Bounds, Radius, Line, Tint(ResolvePaint(Item.Style.Border, Theme, UiColorRole::Border)));
+
+		// Source-style outline: steel at rest, coral while the pointer is on the control.
+		const color Edge = Hovered
+			? WithAlpha(Theme.Accent, 0.65f)
+			: ResolvePaint(Item.Style.Border, Theme, UiColorRole::Border);
+		renderer::draw_rounded_rect(Item.Bounds, Radius, Line, Tint(Edge));
 
 		if (Item.IconGlyph != UiIcon::None)
 		{
@@ -3975,6 +3814,31 @@ void PanelContent::DrawShapesNode(int Node, const UiTheme& Theme, float ScaleVal
 		const color Border = Item.Focus ? Theme.Accent : (Hovered ? Theme.Muted : ResolvePaint(Item.Style.Border, Theme, UiColorRole::Border));
 		renderer::draw_filled_rounded_rect(Item.Bounds, Radius, Tint(ResolvePaint(Item.Style.Background, Theme, UiColorRole::Workspace)));
 		renderer::draw_rounded_rect(Item.Bounds, Radius, std::max(1.f, Line), Tint(Border));
+
+		if (HasSelection(Item))
+		{
+			const float Font = Item.Style.FontSize * ScaleValue;
+			const float Offset = Item.Focus ? InputScroll(Item) : 0.f;
+			int Start = 0;
+			int End = 0;
+			SelectionRange(Item, Start, End);
+
+			const std::wstring Prefix = Item.Text.substr(0, static_cast<size_t>(Start));
+			const std::wstring Chosen = Item.Text.substr(static_cast<size_t>(Start), static_cast<size_t>(End - Start));
+			const float X0 = Item.Bounds.left + 8.f * ScaleValue - Offset + renderer::measure_text(Prefix.c_str(), Font).width();
+			const float X1 = X0 + renderer::measure_text(Chosen.c_str(), Font).width();
+			const rect Inner(Item.Bounds.left + 4.f * ScaleValue, Item.Bounds.top + 3.f * ScaleValue,
+				Item.Bounds.right - 4.f * ScaleValue, Item.Bounds.bottom - 3.f * ScaleValue);
+			const rect Highlight(std::max(Inner.left, X0), Inner.top, std::min(Inner.right, X1), Inner.bottom);
+
+			if (Highlight.width() > 0.5f && Highlight.height() > 0.5f)
+			{
+				renderer::push_clip(Inner);
+				renderer::draw_filled_rounded_rect(Highlight, 2.f * ScaleValue, Tint(WithAlpha(Theme.Accent, 0.28f)));
+				renderer::pop_clip();
+			}
+		}
+
 		break;
 	}
 	case UiNodeKind::Dropdown:
@@ -4004,16 +3868,22 @@ void PanelContent::DrawShapesNode(int Node, const UiTheme& Theme, float ScaleVal
 		renderer::draw_filled_rounded_rect(Track, Half, Tint(UiMix(Theme.Border, Theme.Muted, 0.12f)));
 
 		if (FilledRight > Track.left + 0.5f)
-			renderer::draw_filled_rounded_rect(rect(Track.left, Track.top, FilledRight, Track.bottom), Half, Tint(Theme.Accent));
+		{
+			const rect Fill(Track.left, Track.top, FilledRight, Track.bottom);
+			if (Slider)
+				renderer::draw_rounded_glow(Fill, Half, Tint(WithAlpha(Theme.Accent, Hovered ? 0.16f : 0.09f)), 4.f * ScaleValue);
+			renderer::draw_filled_rounded_rect(Fill, Half, Tint(Theme.Accent));
+		}
 
 		if (Slider)
 		{
-			// Accent disc inside a panel-coloured rim (two fills, no stroke), centred on the track's own
-			// pixel row: the knob used to sit half a pixel below the track it rides on.
-			const float Knob = (Hovered ? 7.f : 6.f) * ScaleValue;
+			// Coral rim around a white knob: two filled discs. A stroked circle leaves a ghosted rim on
+			// small shapes because the outline straddles pixel columns.
+			const float Knob = (Hovered ? 5.8f : 5.2f) * ScaleValue;
 			const vec2 Centre(FilledRight, TrackY);
-			renderer::draw_filled_circle(Centre, Knob, Tint(Opaque(Theme.Panel)));
-			renderer::draw_filled_circle(Centre, std::max(Knob - 1.5f * ScaleValue, 0.5f), Tint(Theme.Accent));
+			renderer::draw_filled_circle(Centre, Knob + 2.f * ScaleValue, Tint(WithAlpha(Theme.Accent, 0.12f + (Hovered ? 0.10f : 0.f))));
+			renderer::draw_filled_circle(Centre, Knob, Tint(Theme.Accent));
+			renderer::draw_filled_circle(Centre, std::max(Knob - 1.1f * ScaleValue, 0.5f), Tint(color(0.965f, 0.975f, 1.f, 0.97f)));
 		}
 		break;
 	}
@@ -4066,15 +3936,22 @@ void PanelContent::DrawShapesNode(int Node, const UiTheme& Theme, float ScaleVal
 		const float Top = std::round(Center.y - Height * 0.5f);
 		const rect Track(Item.Bounds.left + Pad, Top, Item.Bounds.left + Pad + ToggleWidth * ScaleValue, Top + Height);
 		const float KnobY = Track.center().y;
+		const color OffTrack = color(0.175f, 0.200f, 0.255f, 0.92f);
+
+		if (Item.Checked)
+			renderer::draw_rounded_glow(Track, Height * 0.5f, Tint(WithAlpha(Theme.Accent, 0.14f)), 6.f * ScaleValue);
 
 		if (Item.Checked)
 			renderer::draw_filled_rounded_rect(Track, Height * 0.5f, Tint(Theme.Accent));
 		else
-			UiFramedRoundedRect(Track, Height * 0.5f, std::max(1.f, std::round(ScaleValue)), Tint(Hovered ? Theme.Accent : ControlEdge(Theme)), Theme.Workspace);
+			UiFramedRoundedRect(Track, Height * 0.5f, std::max(1.f, std::round(ScaleValue)),
+				Tint(Hovered ? Theme.Accent : ControlEdge(Theme)), OffTrack);
 
-		const float Knob = Height * 0.5f - 4.f * ScaleValue;
+		// White knob on the accent track, muted steel when off; the rim is a second fill, not a stroke.
+		const float Knob = Height * 0.5f - 3.f * ScaleValue;
 		const float KnobX = Item.Checked ? Track.right - Height * 0.5f : Track.left + Height * 0.5f;
-		renderer::draw_filled_circle(vec2(KnobX, KnobY), Knob, Tint(Item.Checked ? color(1.f, 1.f, 1.f, 1.f) : Theme.Muted));
+		renderer::draw_filled_circle(vec2(KnobX, KnobY), Knob,
+			Tint(Item.Checked ? color(1.f, 1.f, 1.f, 1.f) : color(0.790f, 0.835f, 0.900f, 0.95f)));
 		break;
 	}
 	case UiNodeKind::Separator:
@@ -4132,17 +4009,7 @@ void PanelContent::DrawShapesNode(int Node, const UiTheme& Theme, float ScaleVal
 			const float Top = Item.Bounds.top + Inset + static_cast<float>(Index) * Row - Item.Scroll;
 			const rect RowRect(Item.Bounds.left + Inset, Top, RowRight, Top + Row);
 
-			if (ListRowDivider(Item, Index))
-			{
-				// A separator row is a hairline with the row's own height around it.
-				const float Hair = std::max(1.f, std::round(ScaleValue));
-				const float Y = std::round(Top + Row * 0.5f);
-				renderer::draw_filled_rect(rect(RowRect.left + 4.f * ScaleValue, Y, RowRect.right - 4.f * ScaleValue, Y + Hair),
-					Opaque(Theme.Border));
-				continue;
-			}
-
-			if (Index == Item.Selected || std::find(Item.RowAccent.begin(), Item.RowAccent.end(), Index) != Item.RowAccent.end())
+			if (Index == Item.Selected)
 				renderer::draw_filled_rounded_rect(RowRect, 4.f * ScaleValue, Tint(Theme.AccentSoft));
 			else if (HoverAllowed && !Off && PointInRect(RowRect, Mouse) && PointInRect(View, Mouse))
 				renderer::draw_filled_rounded_rect(RowRect, 4.f * ScaleValue, Theme.TabHover);
@@ -4359,6 +4226,12 @@ void PanelContent::DrawShapesNode(int Node, const UiTheme& Theme, float ScaleVal
 	}
 	default:
 		break;
+	}
+
+	if (Item.Paint)
+	{
+		const auto Paint = Item.Paint; // copy: the callback may add nodes
+		Paint(Item.Bounds, Theme, ScaleValue);
 	}
 
 	const bool ClipChildren = Item.Style.Clip || Item.Style.Scroll || Item.Style.ScrollX;
@@ -4624,15 +4497,23 @@ void PanelContent::DrawTextNode(int Node, const UiTheme& Theme, float ScaleValue
 			break;
 
 		renderer::push_clip(rect(Item.Bounds.left + 4.f * ScaleValue, Item.Bounds.top, Item.Bounds.right - 4.f * ScaleValue, Item.Bounds.bottom));
-		if (Item.IconGlyph != UiIcon::None)
 		{
-			// Icon buttons lay the label out right of the icon, matching DrawShapesNode.
-			const float TextX = ButtonContentLeft(Item, ScaleValue) + ButtonIconSize(Item, ScaleValue) + ButtonIconGap * ScaleValue;
-			DrawTextLine(vec2(TextX, CenteredTop), Font, UiAlign::Start, Item.Text.c_str(), TextTint);
-		}
-		else
-		{
-			DrawTextLine(vec2(Item.Bounds.center().x, CenteredTop), Font, UiAlign::Center, Item.Text.c_str(), TextTint);
+			// Powerlay buttons read as small caps: the label is uppercased at paint time, so the
+			// owning panel keeps its readable title-case string for search and tooltips.
+			std::wstring Label = Item.Text;
+			CharUpperBuffW(Label.data(), static_cast<DWORD>(Label.size()));
+			const wchar_t* Text = Label.c_str();
+
+			if (Item.IconGlyph != UiIcon::None)
+			{
+				// Icon buttons lay the label out right of the icon, matching DrawShapesNode.
+				const float TextX = ButtonContentLeft(Item, ScaleValue) + ButtonIconSize(Item, ScaleValue) + ButtonIconGap * ScaleValue;
+				DrawTextLine(vec2(TextX, CenteredTop), Font, UiAlign::Start, Text, TextTint);
+			}
+			else
+			{
+				DrawTextLine(vec2(Item.Bounds.center().x, CenteredTop), Font, UiAlign::Center, Text, TextTint);
+			}
 		}
 		renderer::pop_clip();
 		break;
@@ -4721,37 +4602,55 @@ void PanelContent::DrawTextNode(int Node, const UiTheme& Theme, float ScaleValue
 
 		renderer::push_clip(rect(Item.Bounds.left + 1.f, Item.Bounds.top + 1.f, TextRight, Item.Bounds.bottom - 1.f));
 
+		std::wstring Part;
 		for (int Index = First; Index < Last; Index++)
 		{
 			const float Top = Item.Bounds.top + Inset + static_cast<float>(Index) * Row - Item.Scroll;
 			const rect RowRect(Item.Bounds.left + 1.f, Top, TextRight, Top + Row);
 
 			// Rows are culled to the viewport explicitly: the glyph pass is not reliably scissored.
-			if (!TextVisible(RowRect, ChildVisible) || ListRowDivider(Item, Index))
+			if (!TextVisible(RowRect, ChildVisible))
 				continue;
 
-			const bool Accented = Index == Item.Selected ||
-				std::find(Item.RowAccent.begin(), Item.RowAccent.end(), Index) != Item.RowAccent.end();
-			const float TextX = Item.Bounds.left + Inset + 8.f * ScaleValue;
+			const float TextLeft = Item.Bounds.left + Inset + 8.f * ScaleValue;
+			const float TextY = Top + (Row - RowLine) * 0.5f;
+			const std::wstring& Option = Item.Options[Index];
+			const color OptionTint = Index == Item.Selected ? Tint(Theme.Accent) : TextTint;
 
-			// A dragged character range paints behind its glyphs, so a copied operand is visible as chosen.
-			int SelLow = 0;
-			int SelHigh = 0;
-			ListBoxCharRange(Item, Index, SelLow, SelHigh);
-
-			if (SelHigh > SelLow)
+			// Tab-separated options draw each field in a fixed-width column, so list rows line up
+			// horizontally without turning the widget into a table.
+			if (!Item.ColumnWidths.empty() && Option.find(L'\t') != std::wstring::npos)
 			{
-				const std::wstring& Text = Item.Options[Index];
-				const std::wstring Before = Text.substr(0, static_cast<size_t>(SelLow));
-				const std::wstring Through = Text.substr(0, static_cast<size_t>(SelHigh));
-				const float Left = TextX + renderer::measure_text(Before.c_str(), RowFont).width();
-				const float Right = TextX + renderer::measure_text(Through.c_str(), RowFont).width();
-				renderer::draw_filled_rect(rect(Left, Top + 3.f * ScaleValue, std::max(Left + 2.f * ScaleValue, Right),
-					Top + Row - 3.f * ScaleValue), Tint(Theme.AccentSoft));
-			}
+				size_t Start = 0;
+				float X = TextLeft;
 
-			DrawTextLine(vec2(TextX, Top + (Row - RowLine) * 0.5f), RowFont, UiAlign::Start,
-				Item.Options[Index].c_str(), Accented ? Tint(Theme.Accent) : TextTint);
+				for (size_t Column = 0; Column <= Item.ColumnWidths.size(); Column++)
+				{
+					const size_t Tab = Option.find(L'\t', Start);
+					const size_t Length = (Tab == std::wstring::npos ? Option.size() : Tab) - Start;
+					const float Width = Column < Item.ColumnWidths.size()
+						? Item.ColumnWidths[Column] * ScaleValue
+						: TextRight - X;
+					const float ClipRight = std::min(X + Width, TextRight);
+
+					if (Length > 0 && ClipRight > X)
+					{
+						Part.assign(Option, Start, Length);
+						renderer::push_clip(rect(X, Top, ClipRight, Top + Row));
+						DrawTextLine(vec2(X, TextY), RowFont, UiAlign::Start, Part.c_str(), OptionTint);
+						renderer::pop_clip();
+					}
+
+					X += Width;
+					if (Tab == std::wstring::npos) break;
+					Start = Tab + 1;
+				}
+			}
+			else
+			{
+				DrawTextLine(vec2(TextLeft, TextY), RowFont, UiAlign::Start,
+					Option.c_str(), OptionTint);
+			}
 		}
 
 		renderer::pop_clip();
@@ -4835,28 +4734,6 @@ void PanelContent::DrawTextNode(int Node, const UiTheme& Theme, float ScaleValue
 		const color AddressTint = Tint(Theme.Muted);
 		const color ChangedTint = Tint(Theme.Danger);
 		const int Stride = Item.HexUtf16 ? 2 : 1;
-
-		// Hover tip: a small card naming the byte under the pointer. Its occluder is registered before the
-		// rows so the dump text behind it is cut, and the card paints after them.
-		rect Tip;
-		std::wstring TipText;
-		const float TipFont = 11.5f * ScaleValue;
-		const bool ShowTip = Item.HexHoverTip && !Item.MenuOpen;
-
-		if (ShowTip)
-		{
-			TipText = HexAddressLabel(Item, Item.HexHoverAddress);
-			const float TipWidth = std::min(ContentArea.width(),
-				renderer::measure_text(TipText.c_str(), TipFont).width() + 16.f * ScaleValue);
-			const float TipHeight = 22.f * ScaleValue;
-			const rect View = HasArea(ContentArea) ? ContentArea : Item.Bounds;
-			const float Left = std::clamp(HoverPoint.x + 14.f * ScaleValue, View.left,
-				std::max(View.left, View.right - TipWidth));
-			const float Top = std::clamp(HoverPoint.y + 16.f * ScaleValue, View.top,
-				std::max(View.top, View.bottom - TipHeight));
-			Tip = rect(Left, Top, Left + TipWidth, Top + TipHeight);
-			Occluders.push_back(Tip);
-		}
 
 		for (uint64_t Index = First; Index < Last; Index++)
 		{
@@ -5014,14 +4891,6 @@ void PanelContent::DrawTextNode(int Node, const UiTheme& Theme, float ScaleValue
 						Top + RowPx - 2.f * ScaleValue), Tint(Theme.Accent));
 				}
 			}
-		}
-
-		if (ShowTip)
-		{
-			renderer::draw_filled_rounded_rect(Tip, 5.f * ScaleValue, Opaque(UiMix(Theme.Menu, Theme.Window, 0.25f)));
-			renderer::draw_rounded_rect(Tip, 5.f * ScaleValue, 1.f * ScaleValue, Opaque(Theme.MenuBorder));
-			DrawTextLine(vec2(Tip.left + 8.f * ScaleValue, Tip.top + (Tip.height() - renderer::line_height(TipFont)) * 0.5f),
-				TipFont, UiAlign::Start, TipText.c_str(), Theme.Text);
 		}
 
 		break;

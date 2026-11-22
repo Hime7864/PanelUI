@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <string>
 #include <vector>
 
 struct UiTheme
@@ -36,6 +37,10 @@ inline constexpr float UiTabTextSize = 12.5f;
 inline constexpr float UiBodyTextSize = 13.f;
 inline constexpr float UiTitleTextSize = 15.f;
 inline constexpr float UiRadius = 5.f;
+// Overlay chrome: a search field in the group header and a status strip under the content.
+inline constexpr float UiSearchWidth = 200.f;
+inline constexpr float UiSearchHeight = 22.f;
+inline constexpr float UiFooterHeight = 22.f;
 // Tab strip metrics shared by the layout (workspace.cpp) and the painter (ui.cpp).
 inline constexpr float UiTabTextInset = 12.f;
 inline constexpr float UiTabCloseSize = 18.f;
@@ -71,6 +76,16 @@ inline color UiHex(uint32_t Value, float Alpha = 1.f)
 	const float G = static_cast<float>((Value >> 8) & 0xff) / 255.f;
 	const float B = static_cast<float>(Value & 0xff) / 255.f;
 	return color(R, G, B, Alpha);
+}
+
+// Tabs and section labels read as small caps; the model keeps title case so search and menu.cfg
+// lookups stay readable.
+inline std::wstring UiUpper(std::wstring Value)
+{
+	if (!Value.empty())
+		CharUpperBuffW(Value.data(), static_cast<DWORD>(Value.size()));
+
+	return Value;
 }
 
 inline const std::vector<UiTheme>& UiThemes()
@@ -244,8 +259,164 @@ inline const std::vector<UiTheme>& UiThemes()
 			UiHex(0xffffff),
 			UiHex(0xe9e4f6),
 			UiHex(0xd8d1e8)
+		},
+		{
+			L"Amber Ops",
+			UiHex(0x070a0b),
+			UiHex(0x05080a),
+			UiHex(0x0e1414),
+			UiHex(0x121a19),
+			UiHex(0x1b2624),
+			UiHex(0x15201e),
+			UiHex(0x2a3a35),
+			UiHex(0xf1f0e8),
+			UiHex(0x9a9a86),
+			UiHex(0xf0a43a),
+			UiHex(0xf0a43a, 0.16f),
+			UiHex(0x000000, 0.55f),
+			UiHex(0x000000, 0.55f),
+			UiHex(0xff5b55),
+			UiHex(0xcf3f3f, 0.92f),
+			UiHex(0x0e1414),
+			UiHex(0x1b2624),
+			UiHex(0x34463f)
+		},
+		{
+			L"Neon Grid",
+			UiHex(0x05060d),
+			UiHex(0x03040a),
+			UiHex(0x0b0f1a),
+			UiHex(0x101728),
+			UiHex(0x17233d),
+			UiHex(0x122a3a),
+			UiHex(0x1d3b54),
+			UiHex(0xe8fbff),
+			UiHex(0x6f8ca4),
+			UiHex(0x00e5ff),
+			UiHex(0x00e5ff, 0.15f),
+			UiHex(0x000000, 0.58f),
+			UiHex(0x000000, 0.58f),
+			UiHex(0xff3b6b),
+			UiHex(0xd42a5a, 0.92f),
+			UiHex(0x0b0f1a),
+			UiHex(0x17233d),
+			UiHex(0x24506e)
+		},
+		{
+			L"Terminal",
+			UiHex(0x030a05),
+			UiHex(0x020704),
+			UiHex(0x07150c),
+			UiHex(0x0a1d11),
+			UiHex(0x0f2a18),
+			UiHex(0x0c2414),
+			UiHex(0x174026),
+			UiHex(0xd6ffe0),
+			UiHex(0x6d9f7a),
+			UiHex(0x49ff83),
+			UiHex(0x49ff83, 0.14f),
+			UiHex(0x000000, 0.55f),
+			UiHex(0x000000, 0.55f),
+			UiHex(0xff6464),
+			UiHex(0xcf3d3d, 0.92f),
+			UiHex(0x07150c),
+			UiHex(0x0f2a18),
+			UiHex(0x1f5a32)
+		},
+		{
+			L"Porcelain",
+			UiHex(0xf4f1ea),
+			UiHex(0xfbf8f2),
+			UiHex(0xfffdf8),
+			UiHex(0xf2ede2),
+			UiHex(0xebe4d6),
+			UiHex(0xf6f1e7),
+			UiHex(0xd9d1c2),
+			UiHex(0x24211b),
+			UiHex(0x7b7467),
+			UiHex(0xb5412f),
+			UiHex(0xb5412f, 0.12f),
+			UiHex(0x1a1610, 0.16f),
+			UiHex(0x000000, 0.28f),
+			UiHex(0xc5302a),
+			UiHex(0xb51f1a, 0.92f),
+			UiHex(0xfffdf8),
+			UiHex(0xefe6d8),
+			UiHex(0xd9d1c2)
+		},
+		{
+			L"Vapor",
+			UiHex(0x0b0714),
+			UiHex(0x08050f),
+			UiHex(0x150d24),
+			UiHex(0x1c1230),
+			UiHex(0x2b1b4a),
+			UiHex(0x24173a),
+			UiHex(0x3c2a5c),
+			UiHex(0xf3ecff),
+			UiHex(0xa08bb8),
+			UiHex(0xff5fc8),
+			UiHex(0xff5fc8, 0.15f),
+			UiHex(0x000000, 0.55f),
+			UiHex(0x000000, 0.55f),
+			UiHex(0xff6b9a),
+			UiHex(0xd94277, 0.92f),
+			UiHex(0x150d24),
+			UiHex(0x2b1b4a),
+			UiHex(0x5a3c80)
+		},
+		{
+			L"Fixpack",
+			UiHex(0x07080a),
+			UiHex(0x040507),
+			UiHex(0x0b0d11),
+			UiHex(0x0d1015),
+			UiHex(0x181c23),
+			UiHex(0x14181f),
+			UiHex(0x2b303a),
+			UiHex(0xeef0f5),
+			UiHex(0xaab1be),
+			UiHex(0xff5151),
+			UiHex(0xff5151, 0.14f),
+			UiHex(0x000000, 0.55f),
+			UiHex(0x000000, 0.55f),
+			UiHex(0xff6b6b),
+			UiHex(0xd94a4a, 0.92f),
+			UiHex(0x0b0d11),
+			UiHex(0x1a1f27),
+			UiHex(0x303744)
 		}
 	};
 
 	return List;
+}
+
+// Powerlay palette: near-black glass, coral accent, muted steel text. Selected by the shell in
+// windowed overlay mode so the in-game menu does not inherit a desktop theme.
+inline const UiTheme& UiFixpackTheme()
+{
+	static const UiTheme Theme =
+	{
+		L"Fixpack",
+		UiHex(0x07080a),          // Window
+		UiHex(0x040507),          // Workspace
+		UiHex(0x0b0d11),          // Panel
+		UiHex(0x0d1015),          // Header
+		UiHex(0x181c23),          // TabHover
+		UiHex(0x14181f),          // TabActive
+		UiHex(0x2b303a),          // Border
+		UiHex(0xeef0f5),          // Text
+		UiHex(0xaab1be),          // Muted
+		UiHex(0xff5151),          // Accent
+		UiHex(0xff5151, 0.14f),   // AccentSoft
+		UiHex(0x000000, 0.55f),   // Shadow
+		UiHex(0x000000, 0.55f),   // Overlay
+		UiHex(0xff6b6b),          // Danger
+		UiHex(0xd94a4a, 0.92f),   // CloseHover
+		UiHex(0x0b0d11),          // Menu
+		UiHex(0x1a1f27),          // MenuHover
+		UiHex(0x303744)           // MenuBorder
+	};
+
+	return Theme;
 }
