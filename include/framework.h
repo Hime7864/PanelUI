@@ -136,6 +136,21 @@ struct UiWrapCache
 	std::vector<std::wstring> Lines;
 };
 
+// One run of an input's hint tooltip (a command signature, for example). Muted runs are context,
+// Normal runs are upcoming items, the Active run is highlighted as the part being typed now.
+enum class UiHintTone
+{
+	Muted,
+	Normal,
+	Active
+};
+
+struct UiHintRun
+{
+	std::wstring Text;
+	UiHintTone Tone = UiHintTone::Normal;
+};
+
 struct UiNode
 {
 	UiNodeKind Kind = UiNodeKind::Container;
@@ -174,6 +189,11 @@ struct UiNode
 	UiIcon IconGlyph = UiIcon::None;
 	UiImageFit Fit = UiImageFit::Contain;
 	std::vector<std::wstring> Options;
+	// Optional rich dropdown rows. Parallel to Options; when OptionDetails is non-empty the popup
+	// draws icon | command | description | right-aligned meta instead of one plain label.
+	std::vector<UiIcon> OptionIcons;
+	std::vector<std::wstring> OptionDetails;
+	std::vector<std::wstring> OptionMeta;
 	std::vector<std::wstring> Columns;
 	std::vector<std::vector<std::wstring>> Rows;
 	std::vector<float> ColumnWidths;
@@ -245,6 +265,10 @@ struct UiNode
 	float ScrollX = 0.f;
 	float ScrollMaxX = 0.f;
 	float PopupScroll = 0.f;
+	// Input autocomplete: an Input with Options is its own suggestion popup (Open shows it, Selected
+	// is the highlighted row, OnSelect receives the accepted row). Up/Down/Tab/Enter/Escape route to
+	// it while it is open. Hint is a tooltip drawn above the focused input; empty hides it.
+	std::vector<UiHintRun> Hint;
 	UiWrapCache Wrap;
 	std::function<void()> OnClick;
 	std::function<void(double)> OnChange;
@@ -350,7 +374,9 @@ public:
 	void ClearFocus();
 	int FocusedNode() const { return Focused; }
 	bool HasFocus() const { return Focused >= 0; }
+	void FocusNode(int Node);
 
+	// Open Dropdown, or an Input whose suggestion list is showing.
 	int OpenNode() const;
 	rect DropdownPopup(int Node, rect Limit) const;
 	int DropdownOptionAt(int Node, vec2 Point, rect Limit) const;
@@ -358,6 +384,10 @@ public:
 	void DrawDropdown(int Node, const UiTheme& Theme, float Scale, vec2 Mouse, bool MouseInside, rect Limit) const;
 	void SelectOption(int Node, int Option);
 	void CloseDropdown();
+	// Hint tooltip of an Input: above the field (or above its popup when the popup flipped upward),
+	// below the field when there is no room above. Empty rect when the input has no hint.
+	rect InputHintRect(int Node, rect Limit) const;
+	void DrawInputHint(int Node, const UiTheme& Theme, rect Limit) const;
 
 private:
 	std::vector<UiNode> Nodes;
@@ -442,6 +472,8 @@ private:
 	void DrawTextNode(int Node, const UiTheme& Theme, float Scale, bool CaretVisible, bool Disabled, rect Visible) const;
 	void DrawDebugNode(int Node, float Scale) const;
 	bool Occluded(rect Area) const;
+	// Area minus every occluder, as disjoint rects (one rect when nothing overlaps).
+	std::vector<rect> VisiblePieces(rect Area) const;
 	void DrawScrollbar(const UiNode& Item, const UiTheme& Theme, float Scale) const;
 	void DrawTextLine(vec2 Point, float Size, UiAlign Align, const wchar_t* Text, color Tint) const;
 	color ResolvePaint(UiPaint Paint, const UiTheme& Theme, UiColorRole Fallback) const;

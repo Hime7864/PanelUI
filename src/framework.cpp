@@ -19,6 +19,12 @@ namespace
 	constexpr float DropdownRow = 28.f;
 	constexpr float DropdownPad = 4.f;
 	constexpr int DropdownMaxRows = 8;
+	// Input hint tooltip (command signature): text size, side padding, gap between runs, and the
+	// horizontal inset of the highlight chip behind the active run.
+	constexpr float HintFont = 11.5f;
+	constexpr float HintPad = 9.f;
+	constexpr float HintGap = 7.f;
+	constexpr float HintPill = 5.f;
 	constexpr float CheckSize = 16.f;
 	constexpr float ToggleWidth = 40.f;
 	constexpr float ToggleHeight = 20.f;
@@ -547,17 +553,36 @@ namespace
 	// Icon size inside a button, and the gap between icon and label.
 	constexpr float ButtonIconGap = 7.f;
 
-	float ButtonIconSize(const UiNode& Item, float ScaleValue)
+	// Buttons read as small caps: the label is uppercased at paint time (the node keeps its readable
+	// title-case string for search and tooltips). Measuring and centring must use the same string, or
+	// the measured box is narrower than the painted label and the text gets clipped.
+	std::wstring ButtonLabel(const UiNode& Item)
 	{
-		return std::clamp(Item.Bounds.height() - 14.f * ScaleValue, 12.f * ScaleValue, 18.f * ScaleValue);
+		return UiUpper(Item.Text);
 	}
 
-	// Left edge of a button's content block (icon + gap + label), centred in the button.
+	float ButtonIconSizeFor(float Height, float ScaleValue)
+	{
+		return std::clamp(Height - 14.f * ScaleValue, 12.f * ScaleValue, 18.f * ScaleValue);
+	}
+
+	float ButtonIconSize(const UiNode& Item, float ScaleValue)
+	{
+		return ButtonIconSizeFor(Item.Bounds.height(), ScaleValue);
+	}
+
+	// Width of a button's content block (icon + gap + label) at the given button height.
+	float ButtonContentWidth(const UiNode& Item, float Height, float ScaleValue)
+	{
+		const float IconWidth = Item.IconGlyph != UiIcon::None ? ButtonIconSizeFor(Height, ScaleValue) + ButtonIconGap * ScaleValue : 0.f;
+		const float TextWidth = Item.Text.empty() ? 0.f : renderer::measure_text(ButtonLabel(Item).c_str(), Item.Style.FontSize * ScaleValue).width();
+		return IconWidth + TextWidth;
+	}
+
+	// Left edge of a button's content block, centred in the button.
 	float ButtonContentLeft(const UiNode& Item, float ScaleValue)
 	{
-		const float IconWidth = Item.IconGlyph != UiIcon::None ? ButtonIconSize(Item, ScaleValue) + ButtonIconGap * ScaleValue : 0.f;
-		const float TextWidth = Item.Text.empty() ? 0.f : renderer::measure_text(Item.Text.c_str(), Item.Style.FontSize * ScaleValue).width();
-		return Item.Bounds.center().x - (IconWidth + TextWidth) * 0.5f;
+		return Item.Bounds.center().x - ButtonContentWidth(Item, Item.Bounds.height(), ScaleValue) * 0.5f;
 	}
 }
 
@@ -1991,6 +2016,8 @@ void PanelContent::LayoutFlow(int Node, bool Vertical)
 		float Margin = 0.f;
 		float Weight = 0.f;
 		bool Fill = false;
+		// Auto-sized children may give width/height back when the row does not fit.
+		bool Auto = false;
 	};
 
 	std::vector<FlowItem> Items;
@@ -2032,6 +2059,7 @@ void PanelContent::LayoutFlow(int Node, bool Vertical)
 			Flow.Main = Vertical
 				? MeasureHeight(Child, Parent.Inner.width() - Flow.Margin * 2.f)
 				: MeasureWidth(Child, Parent.Inner.height() - Flow.Margin * 2.f);
+			Flow.Auto = true;
 		}
 
 		if (!Items.empty())
@@ -2039,6 +2067,36 @@ void PanelContent::LayoutFlow(int Node, bool Vertical)
 
 		FixedTotal += Flow.Main + Flow.Margin * 2.f;
 		Items.push_back(Flow);
+	}
+
+	// A row that cannot fit its content shrinks its auto-sized children proportionally, keeping
+	// fixed-size controls intact. Without this, three buttons in a narrow card kept their natural
+	// widths and ran into the next card.
+	const bool ScrollMain = Vertical ? Parent.Style.Scroll : Parent.Style.ScrollX;
+
+	if (!ScrollMain)
+	{
+		const float Overflow = FixedTotal + GapTotal - Available;
+
+		if (Overflow > 0.f)
+		{
+			float AutoTotal = 0.f;
+
+			for (const FlowItem& Flow : Items)
+			{
+				if (Flow.Auto)
+					AutoTotal += Flow.Main + Flow.Margin * 2.f;
+			}
+
+			const float Keep = std::max(0.f, AutoTotal - Overflow);
+			const float Shrink = AutoTotal > 0.f ? Keep / AutoTotal : 0.f;
+
+			for (FlowItem& Flow : Items)
+			{
+				if (Flow.Auto)
+					Flow.Main = std::max(0.f, Flow.Main * Shrink);
+			}
+		}
 	}
 
 	const float Remaining = std::max(0.f, Available - FixedTotal - GapTotal);
@@ -2071,6 +2129,11 @@ void PanelContent::LayoutFlow(int Node, bool Vertical)
 
 		if (Item.Style.Align == UiAlign::Stretch)
 			Flow.Cross = CrossSpace;
+
+		// Auto cross sizes give way to the parent unless that axis scrolls, so an unwrapped label
+		// cannot paint outside its card.
+		if (!(Vertical ? Parent.Style.ScrollX : Parent.Style.Scroll))
+			Flow.Cross = std::min(Flow.Cross, CrossSpace);
 	}
 
 	if (Parent.Style.Scroll && Vertical)
@@ -2117,7 +2180,7 @@ void PanelContent::LayoutFlow(int Node, bool Vertical)
 	for (const FlowItem& Flow : Items)
 	{
 		const UiNode& Item = Nodes[Flow.Node];
-		const float Main = Flow.Fill && FillWeight > 0.f ? Remaining * Flow.Weight / FillWeight : Flow.Main;
+		float Main = Flow.Fill && FillWeight > 0.f ? Remaining * Flow.Weight / FillWeight : Flow.Main;
 		const float Cross = Flow.Cross;
 		const float CrossShift = Vertical && Parent.Style.ScrollX ? Parent.ScrollX : 0.f;
 
@@ -2131,6 +2194,13 @@ void PanelContent::LayoutFlow(int Node, bool Vertical)
 			Offset = CrossEnd - Flow.Margin - Cross;
 
 		const float MainStart = Cursor + Flow.Margin;
+
+		// Keep every child inside the parent's main axis when that axis does not scroll.
+		if (!ScrollMain)
+		{
+			const float MainEnd = Vertical ? Parent.Inner.bottom : Parent.Inner.right;
+			Main = std::min(Main, std::max(0.f, MainEnd - MainStart));
+		}
 
 		if (Vertical)
 			LayoutNode(Flow.Node, rect(Offset, MainStart, Offset + Cross, MainStart + Main));
@@ -2269,8 +2339,12 @@ float PanelContent::MeasureWidth(int Node, float Height)
 	case UiNodeKind::Text:
 		return renderer::measure_text(Item.Text.c_str(), Font).width() + Pad * 2.f;
 	case UiNodeKind::Button:
-		return renderer::measure_text(Item.Text.c_str(), Font).width() + Pad * 2.f + 12.f * Scale +
-			(Item.IconGlyph != UiIcon::None ? 16.f * Scale + ButtonIconGap * Scale : 0.f);
+	{
+		// Sized from what is painted: the uppercased label and the icon at the button's height. The
+		// 12 px extra keeps the content clear of the 4 px clip inset on each side.
+		const float Height = Style.Height == UiSize::Fixed ? Style.HeightValue * Scale : 32.f * Scale;
+		return std::ceil(ButtonContentWidth(Item, Height, Scale) + Pad * 2.f + 12.f * Scale);
+	}
 	case UiNodeKind::Input:
 	case UiNodeKind::Dropdown:
 	case UiNodeKind::Slider:
@@ -3051,6 +3125,7 @@ bool PanelContent::OnMouseDown(vec2 Point, int& DragNode, int& DragKind)
 		// Drag across the text keeps growing the selection from the anchor.
 		DragNode = Hit;
 		DragKind = 7;
+		Invoke(Item.OnClick);
 		return true;
 	}
 	case UiNodeKind::Dropdown:
@@ -3355,24 +3430,8 @@ bool PanelContent::OnChar(wchar_t Char)
 		return true;
 	}
 
-	if (Char == L'\r')
-	{
-		const std::function<void(const std::wstring&)> Submit = Item.OnSubmit;
-		const std::wstring Value = Item.Text;
-		ClearFocus();
-
-		if (Submit)
-			Submit(Value);
-
-		return true;
-	}
-
-	if (Char == 27)
-	{
-		ClearFocus();
-		return true;
-	}
-
+	// Enter, Escape and Tab arrive through OnKey (WM_KEYDOWN). Handling their WM_CHAR echo here too
+	// made one Enter accept a suggestion and then submit, or accept two suggestions in a row.
 	if (Char < 32)
 		return true;
 
@@ -3484,6 +3543,31 @@ bool PanelContent::OnKey(int Key)
 
 	if (!Valid(Focused))
 		return false;
+
+	if (Nodes[Focused].Kind == UiNodeKind::Input && Nodes[Focused].Open && !Nodes[Focused].Options.empty())
+	{
+		UiNode& Field = Nodes[Focused];
+		const int Count = static_cast<int>(Field.Options.size());
+
+		switch (Key)
+		{
+		case VK_DOWN:
+		case VK_UP:
+			Field.Selected = (std::clamp(Field.Selected, 0, Count - 1) + (Key == VK_DOWN ? 1 : Count - 1)) % Count;
+			Field.PopupScroll = std::max(0.f,
+				static_cast<float>(Field.Selected - DropdownMaxRows / 2) * DropdownRow * Scale);
+			return true;
+		case VK_TAB:
+		case VK_RETURN:
+			SelectOption(Focused, std::clamp(Field.Selected, 0, Count - 1));
+			return true;
+		case VK_ESCAPE:
+			Field.Open = false;
+			return true;
+		default:
+			break;
+		}
+	}
 
 	const int Node = Focused;
 	UiNode& Item = Nodes[Node];
@@ -3617,7 +3701,16 @@ bool PanelContent::OnKey(int Key)
 
 		return true;
 	case VK_RETURN:
-		return OnChar(L'\r');
+	{
+		const std::function<void(const std::wstring&)> Submit = Item.OnSubmit;
+		const std::wstring Value = Item.Text;
+		ClearFocus();
+
+		if (Submit)
+			Submit(Value);
+
+		return true;
+	}
 	case VK_ESCAPE:
 		ClearFocus();
 		return true;
@@ -3632,16 +3725,32 @@ void PanelContent::ClearFocus()
 	{
 		Nodes[Focused].Focus = false;
 		Nodes[Focused].SelAnchor = -1;
+
+		// Suggestions belong to the field being edited; they close when it loses focus.
+		if (Nodes[Focused].Kind == UiNodeKind::Input)
+			Nodes[Focused].Open = false;
 	}
 
 	Focused = -1;
+}
+
+void PanelContent::FocusNode(int Node)
+{
+	if (!Valid(Node) || !Nodes[Node].Enabled)
+		return;
+
+	ClearFocus();
+	Focused = Node;
+	Nodes[Node].Focus = true;
 }
 
 int PanelContent::OpenNode() const
 {
 	for (int Node = 0; Node < static_cast<int>(Nodes.size()); Node++)
 	{
-		if (Nodes[Node].Kind == UiNodeKind::Dropdown && Nodes[Node].Open)
+		const UiNode& Item = Nodes[Node];
+
+		if (Item.Open && (Item.Kind == UiNodeKind::Dropdown || (Item.Kind == UiNodeKind::Input && !Item.Options.empty())))
 			return Node;
 	}
 
@@ -3717,6 +3826,89 @@ void PanelContent::SelectOption(int Node, int Option)
 	Item.Selected = Option;
 	Item.Open = false;
 	Invoke(Item.OnSelect, Option);
+}
+
+rect PanelContent::InputHintRect(int Node, rect Limit) const
+{
+	if (!Valid(Node))
+		return rect();
+
+	const UiNode& Item = Nodes[Node];
+
+	if (Item.Kind != UiNodeKind::Input || Item.Hint.empty() || !HasArea(Item.Bounds))
+		return rect();
+
+	const float Font = HintFont * Scale;
+	float Width = HintPad * Scale * 2.f;
+
+	for (size_t Index = 0; Index < Item.Hint.size(); Index++)
+	{
+		const UiHintRun& Run = Item.Hint[Index];
+		Width += renderer::measure_text(Run.Text.c_str(), Font).width();
+		Width += Run.Tone == UiHintTone::Active ? HintPill * Scale * 2.f : 0.f;
+		Width += Index + 1 < Item.Hint.size() ? HintGap * Scale : 0.f;
+	}
+
+	const float Edge = 4.f * Scale;
+	const float Gap = 4.f * Scale;
+	const float Height = std::round(renderer::line_height(Font) + 10.f * Scale);
+	Width = std::min(std::ceil(Width), std::max(0.f, Limit.width() - Edge * 2.f));
+
+	// Stack on the far side of an open popup so the two never overlap.
+	const bool PopupOpen = Item.Open && !Item.Options.empty();
+	const rect Popup = PopupOpen ? DropdownPopup(Node, Limit) : rect();
+	const bool PopupAbove = PopupOpen && Popup.bottom <= Item.Bounds.top + 0.5f;
+
+	float Top = (PopupAbove ? Popup.top : Item.Bounds.top) - Gap - Height;
+
+	if (Top < Limit.top + Edge)
+		Top = (PopupOpen && !PopupAbove ? Popup.bottom : Item.Bounds.bottom) + Gap;
+
+	const float Left = std::clamp(Item.Bounds.left, Limit.left + Edge, std::max(Limit.left + Edge, Limit.right - Width - Edge));
+	return UiSnap(rect(Left, Top, Left + Width, Top + Height));
+}
+
+void PanelContent::DrawInputHint(int Node, const UiTheme& Theme, rect Limit) const
+{
+	const rect Box = InputHintRect(Node, Limit);
+
+	if (!HasArea(Box))
+		return;
+
+	const UiNode& Item = Nodes[Node];
+	const float Font = HintFont * Scale;
+	const float Pill = HintPill * Scale;
+	const color Fill = Opaque(Theme.Menu);
+
+	// Overlay surface: opaque like the dropdown popup, so the content under it cannot bleed through.
+	renderer::draw_filled_rounded_rect(Box, 5.f * Scale, Fill);
+	renderer::draw_rounded_rect(Box, 5.f * Scale, 1.f * Scale, Opaque(Theme.MenuBorder));
+
+	const rect Inner(Box.left + 1.f * Scale, Box.top + 1.f * Scale, Box.right - 1.f * Scale, Box.bottom - 1.f * Scale);
+	const float TextTop = Box.center().y - renderer::line_height(Font) * 0.5f;
+	float X = Box.left + HintPad * Scale;
+
+	renderer::push_clip(Inner);
+
+	for (const UiHintRun& Run : Item.Hint)
+	{
+		const float RunWidth = renderer::measure_text(Run.Text.c_str(), Font).width();
+
+		if (Run.Tone == UiHintTone::Active)
+		{
+			const rect Chip(X, Box.top + 4.f * Scale, X + RunWidth + Pill * 2.f, Box.bottom - 4.f * Scale);
+			renderer::draw_filled_rounded_rect(UiSnap(Chip), 3.f * Scale, UiMix(Fill, Opaque(Theme.Accent), 0.18f));
+			X += Pill;
+		}
+
+		const color Tint = Run.Tone == UiHintTone::Active ? Theme.Accent
+			: Run.Tone == UiHintTone::Normal ? Theme.Text : Theme.Muted;
+		renderer::draw_text(vec2(X, TextTop), Font, text_align::left, Run.Text.c_str(), Tint);
+
+		X += RunWidth + (Run.Tone == UiHintTone::Active ? Pill : 0.f) + HintGap * Scale;
+	}
+
+	renderer::pop_clip();
 }
 
 void PanelContent::CloseDropdown()
@@ -3870,20 +4062,17 @@ void PanelContent::DrawShapesNode(int Node, const UiTheme& Theme, float ScaleVal
 		if (FilledRight > Track.left + 0.5f)
 		{
 			const rect Fill(Track.left, Track.top, FilledRight, Track.bottom);
-			if (Slider)
-				renderer::draw_rounded_glow(Fill, Half, Tint(WithAlpha(Theme.Accent, Hovered ? 0.16f : 0.09f)), 4.f * ScaleValue);
 			renderer::draw_filled_rounded_rect(Fill, Half, Tint(Theme.Accent));
 		}
 
 		if (Slider)
 		{
-			// Coral rim around a white knob: two filled discs. A stroked circle leaves a ghosted rim on
+			// Accent rim around a contrast knob: two filled discs. A stroked circle leaves a ghosted rim on
 			// small shapes because the outline straddles pixel columns.
 			const float Knob = (Hovered ? 5.8f : 5.2f) * ScaleValue;
 			const vec2 Centre(FilledRight, TrackY);
-			renderer::draw_filled_circle(Centre, Knob + 2.f * ScaleValue, Tint(WithAlpha(Theme.Accent, 0.12f + (Hovered ? 0.10f : 0.f))));
 			renderer::draw_filled_circle(Centre, Knob, Tint(Theme.Accent));
-			renderer::draw_filled_circle(Centre, std::max(Knob - 1.1f * ScaleValue, 0.5f), Tint(color(0.965f, 0.975f, 1.f, 0.97f)));
+			renderer::draw_filled_circle(Centre, std::max(Knob - 1.1f * ScaleValue, 0.5f), Tint(UiInkOn(Theme.Accent)));
 		}
 		break;
 	}
@@ -3901,7 +4090,7 @@ void PanelContent::DrawShapesNode(int Node, const UiTheme& Theme, float ScaleVal
 
 		if (Item.Checked)
 		{
-			const color Mark = Tint(color(1.f, 1.f, 1.f, 1.f));
+			const color Mark = Tint(UiInkOn(Theme.Accent));
 			const vec2 A(Box.left + Size * 0.24f, Box.top + Size * 0.52f);
 			const vec2 B(Box.left + Size * 0.42f, Box.top + Size * 0.70f);
 			const vec2 C(Box.left + Size * 0.76f, Box.top + Size * 0.32f);
@@ -3925,7 +4114,7 @@ void PanelContent::DrawShapesNode(int Node, const UiTheme& Theme, float ScaleVal
 		// Checked: a solid accent disc with a light centre. The old ring + gap + dot packed three
 		// concentric edges into 8 px of radius, which read as a muddy target rather than a selection.
 		if (Item.Checked)
-			renderer::draw_filled_circle(Dot, Ring * 0.38f, Tint(color(1.f, 1.f, 1.f, 1.f)));
+			renderer::draw_filled_circle(Dot, Ring * 0.38f, Tint(UiInkOn(Theme.Accent)));
 		else
 			renderer::draw_filled_circle(Dot, std::max(Ring - Stroke, 0.5f), Theme.Workspace);
 		break;
@@ -3936,10 +4125,8 @@ void PanelContent::DrawShapesNode(int Node, const UiTheme& Theme, float ScaleVal
 		const float Top = std::round(Center.y - Height * 0.5f);
 		const rect Track(Item.Bounds.left + Pad, Top, Item.Bounds.left + Pad + ToggleWidth * ScaleValue, Top + Height);
 		const float KnobY = Track.center().y;
-		const color OffTrack = color(0.175f, 0.200f, 0.255f, 0.92f);
-
-		if (Item.Checked)
-			renderer::draw_rounded_glow(Track, Height * 0.5f, Tint(WithAlpha(Theme.Accent, 0.14f)), 6.f * ScaleValue);
+		// Off track and knob derive from the panel and muted ink, so light themes get a light switch.
+		const color OffTrack = UiMix(Opaque(Theme.Panel), Opaque(Theme.Muted), 0.22f);
 
 		if (Item.Checked)
 			renderer::draw_filled_rounded_rect(Track, Height * 0.5f, Tint(Theme.Accent));
@@ -3947,11 +4134,11 @@ void PanelContent::DrawShapesNode(int Node, const UiTheme& Theme, float ScaleVal
 			UiFramedRoundedRect(Track, Height * 0.5f, std::max(1.f, std::round(ScaleValue)),
 				Tint(Hovered ? Theme.Accent : ControlEdge(Theme)), OffTrack);
 
-		// White knob on the accent track, muted steel when off; the rim is a second fill, not a stroke.
+		// On: contrast ink on the accent track. Off: muted ink. The rim is a second fill, not a stroke.
 		const float Knob = Height * 0.5f - 3.f * ScaleValue;
 		const float KnobX = Item.Checked ? Track.right - Height * 0.5f : Track.left + Height * 0.5f;
 		renderer::draw_filled_circle(vec2(KnobX, KnobY), Knob,
-			Tint(Item.Checked ? color(1.f, 1.f, 1.f, 1.f) : color(0.790f, 0.835f, 0.900f, 0.95f)));
+			Tint(Item.Checked ? UiInkOn(Theme.Accent) : Theme.Muted));
 		break;
 	}
 	case UiNodeKind::Separator:
@@ -4231,7 +4418,23 @@ void PanelContent::DrawShapesNode(int Node, const UiTheme& Theme, float ScaleVal
 	if (Item.Paint)
 	{
 		const auto Paint = Item.Paint; // copy: the callback may add nodes
-		Paint(Item.Bounds, Theme, ScaleValue);
+
+		// Painters may draw text straight through the renderer, and glyphs batch after all geometry, so
+		// an overlay above the node cannot hide them by painting over. Under an overlay the painter runs
+		// once per uncovered piece of its bounds instead, like DrawTextLine does for widget text.
+		if (!Occluded(Item.Bounds))
+		{
+			Paint(Item.Bounds, Theme, ScaleValue);
+		}
+		else
+		{
+			for (const rect& Piece : VisiblePieces(Item.Bounds))
+			{
+				renderer::push_clip(Piece);
+				Paint(Item.Bounds, Theme, ScaleValue);
+				renderer::pop_clip();
+			}
+		}
 	}
 
 	const bool ClipChildren = Item.Style.Clip || Item.Style.Scroll || Item.Style.ScrollX;
@@ -4384,7 +4587,18 @@ void PanelContent::DrawTextLine(vec2 Point, float Size, UiAlign Align, const wch
 	// Instead the whole string is drawn once per visible piece of its area, each piece a scissor rect that
 	// excludes every occluder: glyphs are cut at the overlay edge pixel-exactly, never dropped or shifted.
 	const float Margin = renderer::line_height(Size);
-	std::vector<rect> Pieces{ rect(Area.left - Margin, Area.top - Margin, Area.right + Margin, Area.bottom + Margin) };
+
+	for (const rect& Piece : VisiblePieces(rect(Area.left - Margin, Area.top - Margin, Area.right + Margin, Area.bottom + Margin)))
+	{
+		renderer::push_clip(Piece);
+		renderer::draw_text(Point, Size, Mode, Text, Tint);
+		renderer::pop_clip();
+	}
+}
+
+std::vector<rect> PanelContent::VisiblePieces(rect Area) const
+{
+	std::vector<rect> Pieces{ Area };
 	std::vector<rect> Next;
 
 	for (const rect& Cut : Occluders)
@@ -4415,12 +4629,7 @@ void PanelContent::DrawTextLine(vec2 Point, float Size, UiAlign Align, const wch
 		Pieces.swap(Next);
 	}
 
-	for (const rect& Piece : Pieces)
-	{
-		renderer::push_clip(Piece);
-		renderer::draw_text(Point, Size, Mode, Text, Tint);
-		renderer::pop_clip();
-	}
+	return Pieces;
 }
 
 void PanelContent::DrawTextNode(int Node, const UiTheme& Theme, float ScaleValue, bool CaretVisible, bool Disabled, rect Visible) const
@@ -4498,21 +4707,21 @@ void PanelContent::DrawTextNode(int Node, const UiTheme& Theme, float ScaleValue
 
 		renderer::push_clip(rect(Item.Bounds.left + 4.f * ScaleValue, Item.Bounds.top, Item.Bounds.right - 4.f * ScaleValue, Item.Bounds.bottom));
 		{
-			// Powerlay buttons read as small caps: the label is uppercased at paint time, so the
-			// owning panel keeps its readable title-case string for search and tooltips.
-			std::wstring Label = Item.Text;
-			CharUpperBuffW(Label.data(), static_cast<DWORD>(Label.size()));
-			const wchar_t* Text = Label.c_str();
+			const std::wstring Label = ButtonLabel(Item);
 
 			if (Item.IconGlyph != UiIcon::None)
 			{
 				// Icon buttons lay the label out right of the icon, matching DrawShapesNode.
 				const float TextX = ButtonContentLeft(Item, ScaleValue) + ButtonIconSize(Item, ScaleValue) + ButtonIconGap * ScaleValue;
-				DrawTextLine(vec2(TextX, CenteredTop), Font, UiAlign::Start, Text, TextTint);
+				const std::wstring Fitted = UiFitText(Label, Font, Item.Bounds.right - 4.f * ScaleValue - TextX);
+				DrawTextLine(vec2(TextX, CenteredTop), Font, UiAlign::Start, Fitted.c_str(), TextTint);
 			}
 			else
 			{
-				DrawTextLine(vec2(Item.Bounds.center().x, CenteredTop), Font, UiAlign::Center, Text, TextTint);
+				// Centre within the clip inset; a label too wide for its button ends in an ellipsis
+				// rather than being cut mid-glyph.
+				const std::wstring Fitted = UiFitText(Label, Font, Item.Bounds.width() - 8.f * ScaleValue);
+				DrawTextLine(vec2(Item.Bounds.center().x, CenteredTop), Font, UiAlign::Center, Fitted.c_str(), TextTint);
 			}
 		}
 		renderer::pop_clip();
@@ -5043,7 +5252,6 @@ void PanelContent::DrawDropdown(int Node, const UiTheme& Theme, float ScaleValue
 	const float RowRight = Popup.right - (MaxScroll > 0.f ? 10.f : 2.f) * ScaleValue;
 
 	// Popups overlap other panels, so they are always painted opaque regardless of the glass surface alpha.
-	renderer::draw_shadow(Popup, 16.f * ScaleValue, Theme.Shadow);
 	renderer::draw_filled_rounded_rect(Popup, 6.f * ScaleValue, Opaque(Theme.Menu));
 	renderer::draw_rounded_rect(Popup, 6.f * ScaleValue, 1.f * ScaleValue, Opaque(Theme.MenuBorder));
 
@@ -5056,13 +5264,56 @@ void PanelContent::DrawDropdown(int Node, const UiTheme& Theme, float ScaleValue
 	{
 		const float Top = View.top + static_cast<float>(Index) * ItemHeight - Scroll;
 		const rect Row(Popup.left + 2.f * ScaleValue, Top, RowRight, Top + ItemHeight);
+		const bool Selected = Index == Item.Selected;
 
-		if (MouseInside && PointInRect(Row, Mouse) && PointInRect(View, Mouse))
+		if (Selected)
+			renderer::draw_filled_rounded_rect(Row, 4.f * ScaleValue,
+				UiMix(Opaque(Theme.Menu), Opaque(Theme.AccentSoft), Theme.AccentSoft.a));
+		else if (MouseInside && PointInRect(Row, Mouse) && PointInRect(View, Mouse))
 			renderer::draw_filled_rounded_rect(Row, 4.f * ScaleValue, Opaque(Theme.MenuHover));
 
 		const float TextTop = Row.center().y - renderer::line_height(Font) * 0.5f;
-		renderer::draw_text(vec2(Row.left + 8.f * ScaleValue, TextTop), Font, text_align::left,
-			Item.Options[Index].c_str(), Index == Item.Selected ? Theme.Accent : Theme.Text);
+		const bool Rich = Item.OptionDetails.size() == Item.Options.size();
+
+		if (!Rich)
+		{
+			renderer::draw_text(vec2(Row.left + 8.f * ScaleValue, TextTop), Font, text_align::left,
+				Item.Options[Index].c_str(), Selected ? Theme.Accent : Theme.Text);
+			continue;
+		}
+
+		float Left = Row.left + 10.f * ScaleValue;
+		const UiIcon Icon = Index < static_cast<int>(Item.OptionIcons.size())
+			? Item.OptionIcons[static_cast<size_t>(Index)] : UiIcon::None;
+		if (Icon != UiIcon::None)
+		{
+			const float IconSize = 14.f * ScaleValue;
+			const rect IconBox(Left, Row.center().y - IconSize * 0.5f, Left + IconSize, Row.center().y + IconSize * 0.5f);
+			DrawUiIcon(Icon, IconBox, Selected ? Theme.Accent : Theme.Muted, 1.4f * ScaleValue);
+			Left = IconBox.right + 8.f * ScaleValue;
+		}
+
+		renderer::draw_text(vec2(Left, TextTop), Font, text_align::left,
+			Item.Options[Index].c_str(), Selected ? Theme.Accent : Theme.Text);
+
+		const float CommandWidth = renderer::measure_text(Item.Options[Index].c_str(), Font).width();
+		const std::wstring& Detail = Item.OptionDetails[static_cast<size_t>(Index)];
+		const std::wstring Meta = Index < static_cast<int>(Item.OptionMeta.size())
+			? Item.OptionMeta[static_cast<size_t>(Index)] : std::wstring();
+		const float MetaWidth = Meta.empty() ? 0.f : renderer::measure_text(Meta.c_str(), Font).width();
+		const float DetailLeft = Left + CommandWidth + 9.f * ScaleValue;
+		const float MetaLeft = RowRight - 8.f * ScaleValue - MetaWidth;
+		const float DetailRight = Meta.empty() ? RowRight - 6.f * ScaleValue : MetaLeft - 9.f * ScaleValue;
+
+		if (!Detail.empty() && DetailLeft < DetailRight)
+		{
+			renderer::push_clip(rect(DetailLeft, Row.top, DetailRight, Row.bottom));
+			renderer::draw_text(vec2(DetailLeft, TextTop), Font, text_align::left, Detail.c_str(), Theme.Muted);
+			renderer::pop_clip();
+		}
+
+		if (!Meta.empty())
+			renderer::draw_text(vec2(RowRight - 8.f * ScaleValue, TextTop), Font, text_align::right, Meta.c_str(), Theme.Muted);
 	}
 
 	renderer::pop_clip();

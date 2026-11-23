@@ -14,3 +14,5 @@
 #include "framework.h"
 #include "workspace.h"
 #include "ui.h"
+#include "command_palette.h"
+#include "components.h"

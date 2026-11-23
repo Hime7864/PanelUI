@@ -45,11 +45,21 @@ inline constexpr float UiFooterHeight = 22.f;
 inline constexpr float UiTabTextInset = 12.f;
 inline constexpr float UiTabCloseSize = 18.f;
 inline constexpr float UiTabCloseInset = 6.f;
+// Floating headers narrower than this show only the window buttons (no settings, layout, search).
+inline constexpr float UiHeaderToolsMinWidth = 360.f;
 
 // Blend between two theme colours; used for derived tones such as control outlines.
 inline color UiMix(color A, color B, float T)
 {
 	return color(A.r + (B.r - A.r) * T, A.g + (B.g - A.g) * T, A.b + (B.b - A.b) * T, A.a + (B.a - A.a) * T);
+}
+
+// Readable ink on a solid fill (checked toggles, check marks, the active overlay tab, a close button
+// over Danger): near-black on light fills, white on dark ones, so light and dark themes both read.
+inline color UiInkOn(color Fill)
+{
+	const float Luma = Fill.r * 0.2126f + Fill.g * 0.7152f + Fill.b * 0.0722f;
+	return Luma > 0.5f ? color(0.035f, 0.040f, 0.050f, 1.f) : color(1.f, 1.f, 1.f, 1.f);
 }
 
 // Rounds every edge to a whole pixel. Layout snaps its rects so 1 px borders and separators cover one
@@ -86,6 +96,42 @@ inline std::wstring UiUpper(std::wstring Value)
 		CharUpperBuffW(Value.data(), static_cast<DWORD>(Value.size()));
 
 	return Value;
+}
+
+// Fits a single line into MaxWidth: the text itself when it fits, otherwise the longest prefix that
+// fits with a trailing ellipsis, or nothing when even the ellipsis does not fit.
+inline std::wstring UiFitText(const std::wstring& Value, float Size, float MaxWidth)
+{
+	if (MaxWidth <= 0.f)
+		return std::wstring();
+
+	if (renderer::measure_text(Value.c_str(), Size).width() <= MaxWidth)
+		return Value;
+
+	const wchar_t* const Ellipsis = L"\u2026";
+	const float EllipsisWidth = renderer::measure_text(Ellipsis, Size).width();
+	size_t Low = 0;
+	size_t High = Value.size();
+
+	// Longest prefix whose width plus the ellipsis fits; trailing spaces are trimmed so the ellipsis
+	// sits against the last visible glyph.
+	while (Low < High)
+	{
+		const size_t Mid = (Low + High + 1) / 2;
+		if (renderer::measure_text(Value.substr(0, Mid).c_str(), Size).width() + EllipsisWidth <= MaxWidth)
+			Low = Mid;
+		else
+			High = Mid - 1;
+	}
+
+	if (Low == 0)
+		return EllipsisWidth <= MaxWidth ? std::wstring(Ellipsis) : std::wstring();
+
+	std::wstring Prefix = Value.substr(0, Low);
+	while (!Prefix.empty() && Prefix.back() == L' ')
+		Prefix.pop_back();
+
+	return Prefix + Ellipsis;
 }
 
 inline const std::vector<UiTheme>& UiThemes()

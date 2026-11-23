@@ -182,6 +182,42 @@ namespace
 		return Value;
 	}
 
+	// Overlay floating-window header, right to left: close, maximize, minimize (always), then on
+	// headers at least UiHeaderToolsMinWidth wide the settings and layout buttons and the search field.
+	// Button rects, the search rect and the tab row's reserved inset all derive from these numbers.
+	constexpr float HeaderButton = 24.f;
+	constexpr float HeaderButtonGap = 2.f;
+	constexpr float HeaderEdge = 6.f;
+	constexpr float HeaderToolGap = 10.f;
+	constexpr float HeaderSearchGap = 8.f;
+	constexpr float HeaderTabGap = 8.f;
+	constexpr int HeaderWindowSlots = 3;
+	constexpr int HeaderSlots = 5;
+
+	// Distance from the header's right edge to the right edge of a button slot, in DIPs.
+	float HeaderSlotRight(int Slot)
+	{
+		return HeaderEdge + static_cast<float>(Slot) * (HeaderButton + HeaderButtonGap) +
+			(Slot >= HeaderWindowSlots ? HeaderToolGap - HeaderButtonGap : 0.f);
+	}
+
+	// Width the controls occupy from the header's right edge, in DIPs.
+	float HeaderControlsWidth(bool Tools, bool Search)
+	{
+		float Width = HeaderSlotRight((Tools ? HeaderSlots : HeaderWindowSlots) - 1) + HeaderButton;
+
+		if (Tools && Search)
+			Width += HeaderSearchGap + UiSearchWidth;
+
+		return Width;
+	}
+
+	// Position of X along a slider track as 0..1.
+	float SliderFraction(rect Slider, float X)
+	{
+		return std::clamp((X - Slider.left) / std::max(1.f, Slider.width()), 0.f, 1.f);
+	}
+
 	const wchar_t* ZoneName(DockZone Zone)
 	{
 		switch (Zone)
@@ -293,6 +329,7 @@ void UiShell::SetTheme(int Index)
 		return;
 
 	ThemeIndex = Index;
+	ThemeOrigin = Index;
 	ThemeBase = Themes[static_cast<size_t>(Index)];
 	Theme = ThemeBase;
 	ApplyGlass();
@@ -319,6 +356,7 @@ void UiShell::InitializeExternal(HWND InWindow, float InScale, bool InWindowed)
 			if (std::wstring(Themes[Index].Name) == L"Fixpack")
 			{
 				ThemeIndex = static_cast<int>(Index);
+				ThemeOrigin = ThemeIndex;
 				break;
 			}
 		}
@@ -672,21 +710,14 @@ rect UiShell::SearchRect(int Group) const
 		return rect();
 
 	const GroupItem& Item = Workspace.Groups[Group];
-
-	if (Item.Container >= 0 || Item.Header.height() < 1.f || Item.Bounds.width() < 360.f * Scale)
-		return rect();
-
 	const rect Rects = OverlayRectsRect(Group);
-	if (Rects.width() <= 0.f)
+
+	if (Item.Container >= 0 || Rects.width() <= 0.f)
 		return rect();
 
 	const float Height = UiSearchHeight * Scale;
-	const float Right = Rects.left - 8.f * Scale;
+	const float Right = Rects.left - HeaderSearchGap * Scale;
 	const float Left = Right - UiSearchWidth * Scale;
-
-	if (Left < Item.Header.left + 24.f * Scale)
-		return rect();
-
 	const float Top = std::round(Item.Header.center().y - Height * 0.5f);
 	return UiSnap(rect(Left, Top, Right, Top + Height));
 }
@@ -1015,7 +1046,7 @@ void UiShell::DrawSearchField(int Group, const UiTheme& Theme)
 
 	const bool Focused = SearchFocused && Group == ActiveGroup;
 	const bool Hovered = MouseInside && PointInRect(Field, Mouse);
-	const color Fill = color(0.020f, 0.024f, 0.031f, 0.94f);
+	const color Fill = UiMix(Opaque(Theme.Workspace), Opaque(Theme.Header), 0.35f);
 	const color Edge = Focused ? Theme.Accent : (Hovered ? Theme.Muted : Theme.Border);
 
 	renderer::draw_filled_rounded_rect(Field, 4.f * Scale, Fill);
@@ -1105,7 +1136,6 @@ void UiShell::DrawSearchPopup()
 	const float Inset = 4.f * Scale;
 	const int Rows = std::clamp(static_cast<int>(SearchResults.size()), 0, 8);
 
-	renderer::draw_shadow(Popup, 14.f * Scale, Theme.Shadow);
 	renderer::draw_filled_rounded_rect(Popup, 5.f * Scale, Opaque(Theme.Menu));
 	renderer::draw_rounded_rect(Popup, 5.f * Scale, 1.f * Scale, Theme.MenuBorder);
 
@@ -1279,6 +1309,9 @@ void UiShell::DrawGroupContent(int Group, const UiTheme& Theme)
 	if (Bounds.width() < 2.f || Bounds.height() < 2.f)
 		return;
 
+	// Custom painters draw text during the shape pass; they need this frame's cuts too.
+	Content->SetOccluders(GroupCuts(Group));
+
 	renderer::push_clip(Bounds);
 	Content->DrawShapes(Theme, Scale, Mouse, Group == HoverGroup);
 	renderer::pop_clip();
@@ -1325,29 +1358,7 @@ void UiShell::DispatchContentMouseDown(int Group, vec2 Point)
 		ContentDragKind = DragKind;
 	}
 
-	const int Open = Content->OpenNode();
-
-	if (Open >= 0)
-	{
-		OpenDropPanel = Panel;
-		OpenDropNode = Open;
-	}
-	else if (OpenDropPanel == Panel)
-	{
-		OpenDropPanel = -1;
-		OpenDropNode = -1;
-	}
-
-	if (Content->HasFocus())
-	{
-		FocusedPanel = Panel;
-		InputCaretTimer = 0.f;
-		InputCaretVisible = true;
-	}
-	else
-	{
-		FocusedPanel = -1;
-	}
+	TrackOpenDropdown(Panel);
 }
 
 void UiShell::DrawContentOverlay()
@@ -1360,7 +1371,6 @@ void UiShell::DrawContentOverlay()
 			{
 				const rect Bounds = Content->Node(SearchFlashNode).Bounds;
 				const float Pulse = 0.6f + 0.4f * std::sin(static_cast<float>(GetTickCount64()) * 0.012f);
-				renderer::draw_rounded_glow(Bounds, 6.f * Scale, WithAlpha(CurrentTheme().Accent, 0.18f * Pulse), 10.f * Scale);
 				renderer::draw_rounded_rect(Bounds, 6.f * Scale, 1.5f * Scale, WithAlpha(CurrentTheme().Accent, 0.65f * Pulse));
 			}
 		}
@@ -1372,6 +1382,13 @@ void UiShell::DrawContentOverlay()
 
 	DrawSearchPopup();
 
+	const UiTheme& Theme = CurrentTheme();
+	const rect Limit(0.f, 0.f, ClientSize.x, ClientSize.y);
+	int HintNode = -1;
+
+	if (PanelContent* Content = FocusedHint(HintNode))
+		Content->DrawInputHint(HintNode, Theme, Limit);
+
 	if (OpenDropPanel < 0 || OpenDropNode < 0)
 		return;
 
@@ -1382,9 +1399,26 @@ void UiShell::DrawContentOverlay()
 	if (!Content)
 		return;
 
-	const UiTheme& Theme = CurrentTheme();
-	Content->DrawDropdown(OpenDropNode, Theme, Scale, Mouse, MouseInside && !ModalOpen(),
-		rect(0.f, 0.f, ClientSize.x, ClientSize.y));
+	Content->DrawDropdown(OpenDropNode, Theme, Scale, Mouse, MouseInside && !ModalOpen(), Limit);
+}
+
+PanelContent* UiShell::FocusedHint(int& Node)
+{
+	Node = -1;
+
+	if (FocusedPanel < 0 || !IsPanelActive(FocusedPanel) || ModalOpen())
+		return nullptr;
+
+	PanelContent* Content = ContentForPanel(FocusedPanel);
+	if (!Content || !Content->HasFocus())
+		return nullptr;
+
+	const UiNode& Item = Content->Node(Content->FocusedNode());
+	if (Item.Kind != UiNodeKind::Input || Item.Hint.empty())
+		return nullptr;
+
+	Node = Content->FocusedNode();
+	return Content;
 }
 
 bool UiShell::HandleContentOverlay(vec2 Point)
@@ -1405,13 +1439,57 @@ bool UiShell::HandleContentOverlay(vec2 Point)
 	const int Option = Content->DropdownOptionAt(OpenDropNode, Point, Limit);
 
 	if (Option >= 0)
+	{
 		Content->SelectOption(OpenDropNode, Option);
-	else
-		Content->CloseDropdown();
+		// Completion can leave the suggestion list open (a command that takes arguments).
+		TrackOpenDropdown(OpenDropPanel);
+		return true;
+	}
 
+	// An Input's suggestion list: a click on the input keeps it (caret move, refresh); any other
+	// click dismisses it and still reaches what was clicked, so moving to another field takes one
+	// click. Plain dropdowns keep dismiss-and-consume.
+	const UiNode& Open = Content->Node(OpenDropNode);
+	const bool Autocomplete = Open.Kind == UiNodeKind::Input;
+
+	if (Autocomplete && PointInRect(Open.Bounds, Point))
+		return false;
+
+	Content->CloseDropdown();
 	OpenDropPanel = -1;
 	OpenDropNode = -1;
-	return true;
+	return !Autocomplete;
+}
+
+void UiShell::TrackOpenDropdown(int Panel)
+{
+	PanelContent* Content = ContentForPanel(Panel);
+	if (!Content)
+		return;
+
+	const int Open = Content->OpenNode();
+
+	if (Open >= 0)
+	{
+		OpenDropPanel = Panel;
+		OpenDropNode = Open;
+	}
+	else if (OpenDropPanel == Panel)
+	{
+		OpenDropPanel = -1;
+		OpenDropNode = -1;
+	}
+
+	if (Content->HasFocus())
+	{
+		FocusedPanel = Panel;
+		InputCaretTimer = 0.f;
+		InputCaretVisible = true;
+	}
+	else if (FocusedPanel == Panel)
+	{
+		FocusedPanel = -1;
+	}
 }
 
 bool UiShell::ModalOpen() const
@@ -1541,7 +1619,7 @@ void UiShell::BuildOccluders()
 	if (SettingsOpen)
 	{
 		// The card floats over the workspace, so only the content it covers has to stop drawing text.
-		OverlayOccluders.push_back(SettingsCard);
+		OverlayOccluders.push_back(Settings.Card);
 	}
 
 	if (OpenDropPanel >= 0 && IsPanelActive(OpenDropPanel))
@@ -1549,6 +1627,10 @@ void UiShell::BuildOccluders()
 		if (PanelContent* Content = ContentForPanel(OpenDropPanel))
 			OverlayOccluders.push_back(Content->DropdownPopup(OpenDropNode, rect(0.f, 0.f, ClientSize.x, ClientSize.y)));
 	}
+
+	int HintNode = -1;
+	if (PanelContent* Content = FocusedHint(HintNode))
+		OverlayOccluders.push_back(Content->InputHintRect(HintNode, rect(0.f, 0.f, ClientSize.x, ClientSize.y)));
 
 	if (PickerOpen)
 		OverlayOccluders.push_back(PickerRect);
@@ -1582,7 +1664,6 @@ void UiShell::DrawTooltip()
 	const float Alpha = std::clamp((TooltipTimer - Delay) / 0.12f, 0.f, 1.f);
 	const float Size = 11.5f * Scale;
 	const rect& Box = TooltipBox;
-	renderer::draw_shadow(Box, 12.f * Scale, WithAlpha(Theme.Shadow, Alpha));
 	renderer::draw_filled_rounded_rect(Box, 5.f * Scale, WithAlpha(Opaque(Theme.Menu), Alpha));
 	renderer::draw_rounded_rect(Box, 5.f * Scale, 1.f * Scale, WithAlpha(Opaque(Theme.MenuBorder), Alpha));
 	renderer::draw_text(vec2(Box.left + 8.f * Scale, Box.top + 5.f * Scale), Size, text_align::left, Text.c_str(), WithAlpha(Theme.Text, Alpha));
@@ -1614,29 +1695,32 @@ rect UiShell::PickerCloseRect() const
 		PickerRect.right - 10.f * Scale, PickerRect.top + 29.f * Scale);
 }
 
-rect UiShell::OverlayGearRect(int Group) const
+rect UiShell::OverlayButtonRect(int Group, int Slot) const
 {
 	if (!OverlayWindowed || Group < 0 || Group >= static_cast<int>(Workspace.Groups.size()) || !Workspace.Groups[Group].InUse)
 		return rect();
 
 	const GroupItem& Item = Workspace.Groups[Group];
-	if (Item.Bounds.width() < 360.f * Scale || Item.Header.height() < 1.f)
+	if (!Item.Floating || Item.Container >= 0 || Item.Header.height() < 1.f)
 		return rect();
 
-	const float Size = 24.f * Scale;
-	const float Right = Item.Bounds.right - 6.f * Scale - Size;
+	if (Slot >= HeaderWindowSlots && Item.Bounds.width() < UiHeaderToolsMinWidth * Scale)
+		return rect();
+
+	const float Size = HeaderButton * Scale;
+	const float Right = Item.Bounds.right - HeaderSlotRight(Slot) * Scale;
 	const float Top = std::round(Item.Header.center().y - Size * 0.5f);
 	return UiSnap(rect(Right - Size, Top, Right, Top + Size));
 }
 
+rect UiShell::OverlayGearRect(int Group) const
+{
+	return OverlayButtonRect(Group, 3);
+}
+
 rect UiShell::OverlayRectsRect(int Group) const
 {
-	const rect Gear = OverlayGearRect(Group);
-	if (Gear.width() <= 0.f)
-		return rect();
-
-	const float Gap = 6.f * Scale;
-	return UiSnap(rect(Gear.left - Gap - Gear.width(), Gear.top, Gear.left - Gap, Gear.bottom));
+	return OverlayButtonRect(Group, 4);
 }
 
 rect UiShell::ContainerGearRect(int Container) const
@@ -1680,10 +1764,13 @@ void UiShell::UpdateMetrics()
 		? rect(Pad, Pad, std::max(Pad, ClientSize.x - Pad), std::max(Pad, ClientSize.y - Pad))
 		: rect(Pad, BarHeight + Pad, std::max(Pad, ClientSize.x - Pad), std::max(BarHeight + Pad, ClientSize.y - Pad));
 
-	// Reserve room in every group header for the settings / debug buttons and the search field.
+	// Tab rows stop short of the header controls by HeaderTabGap. BuildTabs already keeps a 6 DIP edge
+	// pad, so the inset is the controls' width minus that pad.
+	const float TabPad = 6.f;
 	Workspace.HeaderRightInset = OverlayWindowed
-		? 64.f * Scale + (SearchEnabled ? (UiSearchWidth + 8.f) * Scale : 0.f)
-		: 0.f;
+		? (HeaderControlsWidth(true, SearchEnabled) + HeaderTabGap - TabPad) * Scale : 0.f;
+	Workspace.HeaderNarrowInset = OverlayWindowed
+		? (HeaderControlsWidth(false, false) + HeaderTabGap - TabPad) * Scale : 0.f;
 
 	const float ButtonSize = 30.f * Scale;
 	SettingsButton = rect(10.f * Scale, (BarHeight - ButtonSize) * 0.5f,
@@ -1724,45 +1811,112 @@ void UiShell::UpdateMetrics()
 	DebugButton = UiSnap(rect(DebugRight - ButtonSize, (BarHeight - ButtonSize) * 0.5f,
 		DebugRight, (BarHeight + ButtonSize) * 0.5f));
 
-	const float CardWidth = 700.f * Scale;
-	const float CardHeight = 540.f * Scale;
-	const float CardLeft = std::round((ClientSize.x - CardWidth) * 0.5f);
-	const float CardTop = std::round((ClientSize.y - CardHeight) * 0.5f);
-	SettingsCard = rect(CardLeft, CardTop, CardLeft + CardWidth, CardTop + CardHeight);
-	SettingsClose = UiSnap(rect(CardLeft + CardWidth - 44.f * Scale, CardTop + 12.f * Scale,
-		CardLeft + CardWidth - 16.f * Scale, CardTop + 40.f * Scale));
+	LayoutSettings();
+}
 
-	ThemeRows.clear();
-	const float RowLeft = CardLeft + 20.f * Scale;
-	const float CellWidth = 130.f * Scale;
-	const float CellHeight = 34.f * Scale;
-	const float CellGapX = 10.f * Scale;
-	const float CellGapY = 6.f * Scale;
-	const float GridTop = CardTop + 92.f * Scale;
+void UiShell::LayoutSettings()
+{
+	// Two columns under a header: THEME and SURFACE on the left, COLORS on the right. Every number
+	// is in DIPs; the card anchors on the window that opened it (overlay) or the client (window).
+	const float Pad = 20.f;
+	const float HeaderHeight = 52.f;
+	const float ColumnGap = 24.f;
+	const float LeftWidth = 340.f;
+	const float RightWidth = 276.f;
+	const float HeadingHeight = 20.f;
+	const float HeadingGap = 8.f;
+	const float SectionGap = 18.f;
+	const float ChipHeight = 30.f;
+	const float ChipGap = 6.f;
+	const float ToggleRowHeight = 32.f;
+	const float SliderRowHeight = 44.f;
+	const float ColorRowHeight = 30.f;
+	const float ColorRowGap = 2.f;
+	const float ButtonHeight = 30.f;
 
-	for (size_t Index = 0; Index < UiThemes().size(); Index++)
+	const size_t ThemeCount = UiThemes().size();
+	const size_t ColorCount = sizeof(ColorRoles) / sizeof(ColorRoles[0]);
+	const size_t ChipRows = (ThemeCount + 1) / 2;
+	const float GridHeight = static_cast<float>(ChipRows) * ChipHeight + static_cast<float>(ChipRows > 0 ? ChipRows - 1 : 0) * ChipGap;
+	const float LeftHeight = HeadingHeight + HeadingGap + GridHeight + SectionGap + HeadingHeight + HeadingGap +
+		ToggleRowHeight + SliderRowHeight * 2.f;
+	const float RightHeight = HeadingHeight + HeadingGap + static_cast<float>(ColorCount) * (ColorRowHeight + ColorRowGap) +
+		12.f + ButtonHeight;
+	const float Width = (Pad * 2.f + LeftWidth + ColumnGap + RightWidth) * Scale;
+	const float Height = (HeaderHeight + 16.f + std::max(LeftHeight, RightHeight) + Pad) * Scale;
+
+	SettingsLayout& L = Settings;
+	const rect Client(0.f, 0.f, ClientSize.x, ClientSize.y);
+	const bool Anchored = OverlayWindowed && ActiveGroup >= 0 && ActiveGroup < static_cast<int>(Workspace.Groups.size()) &&
+		Workspace.Groups[ActiveGroup].InUse;
+	const rect Anchor = Anchored ? Workspace.Groups[ActiveGroup].Bounds : Client;
+	const float Margin = 8.f * Scale;
+	const float Left = std::clamp(std::round(Anchor.center().x - Width * 0.5f), Margin, std::max(Margin, ClientSize.x - Width - Margin));
+	const float Top = std::clamp(std::round(Anchor.center().y - Height * 0.5f), Margin, std::max(Margin, ClientSize.y - Height - Margin));
+
+	L.Scrim = Anchor;
+	L.Card = rect(Left, Top, Left + Width, Top + Height);
+	L.Header = rect(Left, Top, Left + Width, Top + HeaderHeight * Scale);
+	const float CloseSize = 26.f * Scale;
+	const float CloseTop = std::round(L.Header.center().y - CloseSize * 0.5f);
+	L.Close = UiSnap(rect(L.Card.right - 13.f * Scale - CloseSize, CloseTop, L.Card.right - 13.f * Scale, CloseTop + CloseSize));
+
+	// Left column.
+	const float ColumnLeft = Left + Pad * Scale;
+	const float ColumnRight = ColumnLeft + LeftWidth * Scale;
+	float Y = L.Header.bottom + 16.f * Scale;
+
+	L.ThemeHeading = rect(ColumnLeft, Y, ColumnRight, Y + HeadingHeight * Scale);
+	Y = L.ThemeHeading.bottom + HeadingGap * Scale;
+
+	const float ChipWidth = (LeftWidth - ChipGap) * 0.5f * Scale;
+	L.Themes.clear();
+
+	for (size_t Index = 0; Index < ThemeCount; Index++)
 	{
-		const size_t Column = Index % 2;
-		const size_t Row = Index / 2;
-		const float Left = RowLeft + static_cast<float>(Column) * (CellWidth + CellGapX);
-		const float Top = GridTop + static_cast<float>(Row) * (CellHeight + CellGapY);
-		ThemeRows.push_back(rect(Left, Top, Left + CellWidth, Top + CellHeight));
+		const float ChipLeft = ColumnLeft + static_cast<float>(Index % 2) * (ChipWidth + ChipGap * Scale);
+		const float ChipTop = Y + static_cast<float>(Index / 2) * (ChipHeight + ChipGap) * Scale;
+		L.Themes.push_back(UiSnap(rect(ChipLeft, ChipTop, ChipLeft + ChipWidth, ChipTop + ChipHeight * Scale)));
 	}
 
-	GlassToggle = rect(RowLeft, CardTop + 398.f * Scale, RowLeft + 150.f * Scale, CardTop + 426.f * Scale);
-	GlassSlider = rect(RowLeft, CardTop + 448.f * Scale, RowLeft + 250.f * Scale, CardTop + 472.f * Scale);
-	SurfaceSlider = rect(RowLeft, CardTop + 498.f * Scale, RowLeft + 250.f * Scale, CardTop + 522.f * Scale);
+	Y += (GridHeight + SectionGap) * Scale;
+	L.SurfaceHeading = rect(ColumnLeft, Y, ColumnRight, Y + HeadingHeight * Scale);
+	Y = L.SurfaceHeading.bottom + HeadingGap * Scale;
 
-	ColorRows.clear();
-	const float ColorLeft = CardLeft + 330.f * Scale;
-	const float ColorRight = CardLeft + CardWidth - 20.f * Scale;
-	float ColorTop = CardTop + 94.f * Scale;
+	L.GlassRow = rect(ColumnLeft, Y, ColumnRight, Y + ToggleRowHeight * Scale);
+	const float ToggleTop = std::round(L.GlassRow.center().y - 10.f * Scale);
+	L.GlassToggle = UiSnap(rect(ColumnRight - 40.f * Scale, ToggleTop, ColumnRight, ToggleTop + 20.f * Scale));
+	Y = L.GlassRow.bottom;
 
-	for (size_t Index = 0; Index < sizeof(ColorRoles) / sizeof(ColorRoles[0]); Index++)
+	// Slider rows: label and value on the first line, the track centred in the lower part.
+	const auto SliderRow = [&](rect& Row, rect& Slider)
 	{
-		ColorRows.push_back(rect(ColorLeft, ColorTop, ColorRight, ColorTop + 30.f * Scale));
-		ColorTop += 32.f * Scale;
+		Row = rect(ColumnLeft, Y, ColumnRight, Y + SliderRowHeight * Scale);
+		const float TrackY = std::round(Row.top + 31.f * Scale);
+		Slider = rect(ColumnLeft + 6.f * Scale, TrackY - 8.f * Scale, ColumnRight - 6.f * Scale, TrackY + 8.f * Scale);
+		Y = Row.bottom;
+	};
+
+	SliderRow(L.TintRow, L.TintSlider);
+	SliderRow(L.SurfaceRow, L.SurfaceSlider);
+
+	// Right column.
+	const float RightLeft = ColumnRight + ColumnGap * Scale;
+	const float RightRight = RightLeft + RightWidth * Scale;
+	Y = L.Header.bottom + 16.f * Scale;
+
+	L.ColorHeading = rect(RightLeft, Y, RightRight, Y + HeadingHeight * Scale);
+	Y = L.ColorHeading.bottom + HeadingGap * Scale;
+	L.Colors.clear();
+
+	for (size_t Index = 0; Index < ColorCount; Index++)
+	{
+		L.Colors.push_back(UiSnap(rect(RightLeft, Y, RightRight, Y + ColorRowHeight * Scale)));
+		Y += (ColorRowHeight + ColorRowGap) * Scale;
 	}
+
+	Y += 12.f * Scale;
+	L.Reset = UiSnap(rect(RightRight - 132.f * Scale, Y, RightRight, Y + ButtonHeight * Scale));
 }
 
 void UiShell::Frame()
@@ -1933,7 +2087,7 @@ void UiShell::DrawAppBar()
 
 	const bool Maximized = IsZoomed(Window) != 0;
 	const rect Controls[3] = { WindowMin, WindowMax, WindowClose };
-	const color White = color(1.f, 1.f, 1.f, 1.f);
+	const CaptionGlyph Glyphs[3] = { CaptionGlyph::Minimize, Maximized ? CaptionGlyph::Restore : CaptionGlyph::Maximize, CaptionGlyph::Close };
 
 	for (int Index = 0; Index < 3; Index++)
 	{
@@ -1943,40 +2097,57 @@ void UiShell::DrawAppBar()
 		if (Hovered)
 			renderer::draw_filled_rect(Controls[Index], CloseButton ? Theme.Danger : Theme.TabHover);
 
-		const color Tint = Hovered ? (CloseButton ? White : Theme.Text) : Theme.Muted;
+		DrawCaptionGlyph(Glyphs[Index], Controls[Index].center(),
+			Hovered ? (CloseButton ? UiInkOn(Theme.Danger) : Theme.Text) : Theme.Muted);
+	}
+}
 
-		// Windows caption metrics: a 10 px glyph drawn with whole-pixel hairlines on the pixel grid, so
-		// the minimize bar and maximize box are one crisp pixel wide instead of two half-lit rows.
-		const float Hair = std::max(1.f, std::round(Scale));
-		const float Size = std::round(10.f * Scale);
-		const vec2 Center = Controls[Index].center();
-		const float Left = std::floor(Center.x - Size * 0.5f);
-		const float Top = std::floor(Center.y - Size * 0.5f);
-		const rect Box(Left, Top, Left + Size, Top + Size);
+void UiShell::DrawCaptionGlyph(CaptionGlyph Glyph, vec2 Center, color Tint)
+{
+	// Windows caption metrics: a 10 px glyph drawn with whole-pixel hairlines on the pixel grid, so
+	// the minimize bar and maximize box are one crisp pixel wide instead of two half-lit rows.
+	const float Hair = std::max(1.f, std::round(Scale));
+	const float Size = std::round(10.f * Scale);
+	const float Left = std::floor(Center.x - Size * 0.5f);
+	const float Top = std::floor(Center.y - Size * 0.5f);
+	const rect Box(Left, Top, Left + Size, Top + Size);
 
-		if (Index == 0)
-		{
-			const float Y = std::floor(Center.y);
-			renderer::draw_filled_rect(rect(Box.left, Y, Box.right, Y + Hair), Tint);
-		}
-		else if (Index == 1 && !Maximized)
-		{
-			renderer::draw_rect(Box, Hair, Tint);
-		}
-		else if (Index == 1)
-		{
-			// Restore: a front square at the bottom-left, and the top and right edges of the one behind it.
-			const float Shift = std::round(2.f * Scale);
-			renderer::draw_rect(rect(Box.left, Box.top + Shift, Box.right - Shift, Box.bottom), Hair, Tint);
-			renderer::draw_filled_rect(rect(Box.left + Shift, Box.top, Box.right, Box.top + Hair), Tint);
-			renderer::draw_filled_rect(rect(Box.right - Hair, Box.top, Box.right, Box.bottom - Shift), Tint);
-		}
-		else
-		{
-			const float Stroke = 1.2f * Scale;
-			renderer::draw_line(vec2(Box.left, Box.top), vec2(Box.right, Box.bottom), Stroke, Tint);
-			renderer::draw_line(vec2(Box.right, Box.top), vec2(Box.left, Box.bottom), Stroke, Tint);
-		}
+	switch (Glyph)
+	{
+	case CaptionGlyph::Minimize:
+	{
+		const float Y = std::floor(Center.y);
+		renderer::draw_filled_rect(rect(Box.left, Y, Box.right, Y + Hair), Tint);
+		break;
+	}
+	case CaptionGlyph::Maximize:
+		renderer::draw_rect(Box, Hair, Tint);
+		break;
+	case CaptionGlyph::Restore:
+	{
+		// A front square at the bottom-left, and the top and right edges of the one behind it.
+		const float Shift = std::round(2.f * Scale);
+		renderer::draw_rect(rect(Box.left, Box.top + Shift, Box.right - Shift, Box.bottom), Hair, Tint);
+		renderer::draw_filled_rect(rect(Box.left + Shift, Box.top, Box.right, Box.top + Hair), Tint);
+		renderer::draw_filled_rect(rect(Box.right - Hair, Box.top, Box.right, Box.bottom - Shift), Tint);
+		break;
+	}
+	case CaptionGlyph::Close:
+	{
+		const float Stroke = 1.2f * Scale;
+		renderer::draw_line(vec2(Box.left, Box.top), vec2(Box.right, Box.bottom), Stroke, Tint);
+		renderer::draw_line(vec2(Box.right, Box.top), vec2(Box.left, Box.bottom), Stroke, Tint);
+		break;
+	}
+	case CaptionGlyph::Expand:
+	{
+		// A collapsed window's minimize button: a chevron pointing down, "open me again".
+		const float Stroke = 1.2f * Scale;
+		const float Y = std::floor(Center.y) - 2.f * Scale;
+		renderer::draw_line(vec2(Box.left + Scale, Y), vec2(Center.x, Y + 4.f * Scale), Stroke, Tint);
+		renderer::draw_line(vec2(Center.x, Y + 4.f * Scale), vec2(Box.right - Scale, Y), Stroke, Tint);
+		break;
+	}
 	}
 }
 
@@ -2084,14 +2255,8 @@ void UiShell::BuildGroupClips()
 	}
 }
 
-void UiShell::DrawGroupText(int Group)
+std::vector<rect> UiShell::GroupCuts(int Group) const
 {
-	if (Group < 0 || Group >= static_cast<int>(Workspace.Groups.size()) || !Workspace.Groups[Group].InUse)
-		return;
-
-	if (Group >= static_cast<int>(GroupClips.size()))
-		return;
-
 	// The renderer paints every glyph after all geometry, so an opaque overlay drawn later cannot hide
 	// text submitted earlier. Overlays and every group stacked above this one therefore cut the text.
 	std::vector<rect> Cuts = OverlayOccluders;
@@ -2114,6 +2279,19 @@ void UiShell::DrawGroupText(int Group)
 			Cuts.push_back(Workspace.Groups[Higher].Bounds);
 	}
 
+	return Cuts;
+}
+
+void UiShell::DrawGroupText(int Group)
+{
+	if (Group < 0 || Group >= static_cast<int>(Workspace.Groups.size()) || !Workspace.Groups[Group].InUse)
+		return;
+
+	if (Group >= static_cast<int>(GroupClips.size()))
+		return;
+
+	const std::vector<rect> Cuts = GroupCuts(Group);
+
 	std::vector<rect> Clips = GroupClips[Group];
 
 	for (rect Cut : Cuts)
@@ -2134,30 +2312,27 @@ void UiShell::DrawGroupText(int Group)
 		if (Tab.Panel < 0 || Tab.Panel >= static_cast<int>(Workspace.Panels.size()))
 			continue;
 
-		const bool Active = Tab.Panel == Item.Active;
-		const float TextRight = Tab.Bounds.right - 4.f * Scale;
-		const rect TextClip(Tab.Bounds.left + 2.f * Scale, Tab.Bounds.top, TextRight, Tab.Bounds.bottom);
+		if (Tab.Label.empty())
+			continue;
 
-		// Clips already exclude every overlay and higher floating group, so covered parts of the label are
-		// scissored away instead of the whole label disappearing.
+		const bool Active = Tab.Panel == Item.Active;
+		const float Top = Tab.Bounds.center().y - renderer::line_height(Size) * 0.5f;
+		const color TabTint = Active
+			? (OverlayWindowed ? UiInkOn(Theme.Accent) : Theme.Text)
+			: Theme.Muted;
+
+		// The label is already fitted inside the tab with equal side insets (BuildTabs); the clip only
+		// removes parts covered by overlays and higher floating groups.
 		for (const rect& Visible : Clips)
 		{
-			const rect Clip = IntersectRect(TextClip, Visible);
+			const rect Clip = IntersectRect(Tab.Bounds, Visible);
 
 			if (Clip.width() <= 0.f || Clip.height() <= 0.f)
 				continue;
 
 			renderer::push_clip(Clip);
-
-			{
-				const float Top = Tab.Bounds.center().y - renderer::line_height(Size) * 0.5f;
-				const std::wstring Label = UiUpper(Workspace.Panels[Tab.Panel].Title);
-				const color TabTint = Active
-					? (OverlayWindowed ? color(0.031f, 0.036f, 0.047f, 1.f) : Theme.Text)
-					: Theme.Muted;
-				renderer::draw_text(vec2(Tab.Bounds.left + UiTabTextInset * Scale, Top), Size, text_align::left,
-					Label.c_str(), WithAlpha(TabTint, SettingsOpen ? 0.45f : 1.f));
-			}
+			renderer::draw_text(vec2(Tab.LabelLeft, Top), Size, text_align::left,
+				Tab.Label.c_str(), WithAlpha(TabTint, SettingsOpen ? 0.45f : 1.f));
 
 			renderer::pop_clip();
 		}
@@ -2187,15 +2362,6 @@ void UiShell::DrawGroup(int GroupIndex)
 
 	if (GroupIndex < static_cast<int>(GroupOpaque.size()) && GroupOpaque[GroupIndex])
 		Fill.a = 1.f;
-
-	// Floating panels sit above the dock, so they get elevation; a translucent (glass) fill would show
-	// the shadow through itself, so only opaque floating panels cast one.
-	if (Item.Floating && Fill.a > 0.98f)
-		renderer::draw_shadow(Bounds, 18.f * Scale, Theme.Shadow);
-
-	// A faint coral halo separates the window from bright game frames without dimming them.
-	if (Item.Floating)
-		renderer::draw_rounded_glow(Bounds, Radius, WithAlpha(Theme.Accent, 0.035f), 16.f * Scale);
 
 	renderer::draw_filled_rounded_rect(Bounds, Radius, Fill);
 	DrawTabStrip(GroupIndex);
@@ -2244,7 +2410,6 @@ void UiShell::DrawTabStrip(int GroupIndex)
 		{
 			if (OverlayWindowed)
 			{
-				renderer::draw_rounded_glow(Tab.Bounds, 4.f * Scale, WithAlpha(Theme.Accent, 0.16f), 6.f * Scale);
 				renderer::draw_filled_rounded_rect(Tab.Bounds, 4.f * Scale, Theme.Accent);
 			}
 			else
@@ -2301,6 +2466,30 @@ void UiShell::DrawTabStrip(int GroupIndex)
 				Rects.center().x + Glyph * 0.5f, Rects.center().y + Glyph * 0.5f),
 				RectsHover || DebugRects ? Theme.Text : Theme.Muted, 1.3f * Scale);
 		}
+
+		// Window buttons: minimize (expand chevron while collapsed), maximize / restore, close.
+		const CaptionGlyph Glyphs[HeaderWindowSlots] =
+		{
+			CaptionGlyph::Close,
+			Item.Maximized ? CaptionGlyph::Restore : CaptionGlyph::Maximize,
+			Item.Collapsed ? CaptionGlyph::Expand : CaptionGlyph::Minimize
+		};
+
+		for (int Slot = 0; Slot < HeaderWindowSlots; Slot++)
+		{
+			const rect Button = OverlayButtonRect(GroupIndex, Slot);
+			if (Button.width() <= 0.f)
+				continue;
+
+			const bool Hovered = Over && PointInRect(Button, Mouse);
+			const bool CloseButton = Slot == 0;
+
+			if (Hovered)
+				renderer::draw_filled_rounded_rect(Button, 5.f * Scale, CloseButton ? Theme.Danger : Theme.TabHover);
+
+			DrawCaptionGlyph(Glyphs[Slot], Button.center(),
+				Hovered ? (CloseButton ? UiInkOn(Theme.Danger) : Theme.Text) : Theme.Muted);
+		}
 	}
 }
 
@@ -2331,7 +2520,9 @@ void UiShell::DrawTabDropMarker(int Group)
 
 void UiShell::ApplyBackdrop()
 {
-	if (!Window)
+	// Overlay hosts own the window (a game's, or a transparent overlay). A DWM backdrop there painted
+	// acrylic behind every transparent pixel, which framed the overlay in a grey window.
+	if (!Window || Overlay)
 		return;
 
 	const int Backdrop = GlassMode ? 3 : 1;
@@ -2381,14 +2572,18 @@ void UiShell::OpenPicker(int Role)
 	RgbToHsv(Value, PickerHue, PickerSat, PickerVal);
 	PickerAlpha = Value.a;
 
+	// Beside the card (right if it fits, else left), level with the row being edited.
 	const float Width = 250.f * Scale;
 	const float Height = 292.f * Scale;
-	const rect Row = Role < static_cast<int>(ColorRows.size()) ? ColorRows[Role] : ColorRows.back();
+	const rect Row = Role < static_cast<int>(Settings.Colors.size()) ? Settings.Colors[Role] : Settings.Card;
+	const float Gap = 10.f * Scale;
 
-	float Left = SettingsCard.right - Width - 20.f * Scale;
-	float Top = Row.center().y - 60.f * Scale;
-	Left = std::clamp(Left, 10.f * Scale, std::max(10.f * Scale, ClientSize.x - Width - 10.f * Scale));
-	Top = std::clamp(Top, 10.f * Scale, std::max(10.f * Scale, ClientSize.y - Height - 10.f * Scale));
+	float Left = Settings.Card.right + Gap;
+	if (Left + Width > ClientSize.x - Gap)
+		Left = Settings.Card.left - Gap - Width;
+	float Top = Row.top - 12.f * Scale;
+	Left = std::clamp(Left, Gap, std::max(Gap, ClientSize.x - Width - Gap));
+	Top = std::clamp(Top, Gap, std::max(Gap, ClientSize.y - Height - Gap));
 
 	PickerRect = rect(Left, Top, Left + Width, Top + Height);
 	PickerSv = rect(Left + 14.f * Scale, Top + 44.f * Scale, Left + Width - 14.f * Scale, Top + 44.f * Scale + 150.f * Scale);
@@ -2468,7 +2663,6 @@ void UiShell::DrawColorPicker()
 	const UiTheme& Theme = CurrentTheme();
 	const color Value = ThemeBase.*(ColorRoles[PickerRole].Field);
 
-	renderer::draw_shadow(PickerRect, 20.f * Scale, Theme.Shadow);
 	renderer::draw_filled_rounded_rect(PickerRect, 10.f * Scale, Opaque(Theme.Menu));
 	renderer::draw_rounded_rect(PickerRect, 10.f * Scale, 1.f * Scale, Theme.MenuBorder);
 
@@ -2548,7 +2742,6 @@ void UiShell::DrawContainer(int ContainerIndex)
 		DrawNode(Workspace.Nodes[Node].Second);
 	};
 
-	renderer::draw_shadow(Bounds, 18.f * Scale, Theme.Shadow);
 	renderer::draw_filled_rounded_rect(Bounds, Radius, Theme.Panel);
 
 	const rect Header = ContainerHeaderBounds(Bounds, Scale);
@@ -2699,7 +2892,6 @@ void UiShell::DrawDragOverlay()
 	const rect Ghost(Mouse.x + 14.f * Scale, Mouse.y + 12.f * Scale,
 		Mouse.x + 14.f * Scale + Width, Mouse.y + 12.f * Scale + Height);
 
-	renderer::draw_shadow(Ghost, 14.f * Scale, Theme.Shadow);
 	renderer::draw_filled_rounded_rect(Ghost, 8.f * Scale, Opaque(Theme.Panel));
 	renderer::draw_rounded_rect(Ghost, 8.f * Scale, 1.f, Theme.Accent);
 
@@ -2765,7 +2957,7 @@ void UiShell::DrawDockGuide(int Group, float Alpha)
 		renderer::draw_rounded_rect(Cells[Index], 7.f * Scale, 1.f * Scale,
 			WithAlpha(Active ? Theme.Accent : Theme.Border, Alpha));
 
-		DrawGuideIcon(Cells[Index], Zone, Active ? color(1.f, 1.f, 1.f, 1.f) : WithAlpha(Theme.Muted, Alpha));
+		DrawGuideIcon(Cells[Index], Zone, Active ? UiInkOn(Theme.Accent) : WithAlpha(Theme.Muted, Alpha));
 	}
 
 	renderer::pop_scale();
@@ -3212,131 +3404,177 @@ rect UiShell::EdgeRegion(DockZone Zone) const
 	}
 }
 
+void UiShell::DrawSettingsHeading(rect Bounds, const wchar_t* Text, const UiTheme& Theme)
+{
+	// Same caption as the content cards: accent pip, small-caps label, hairline to the column edge.
+	const float Pip = 3.f * Scale;
+	const float Y = std::round(Bounds.center().y);
+	renderer::draw_filled_rounded_rect(rect(Bounds.left, Y - Pip, Bounds.left + Pip * 2.f, Y + Pip), Pip, Theme.Accent);
+
+	const float Size = 10.f * Scale;
+	const std::wstring Label = UiUpper(Text);
+	const float LabelLeft = Bounds.left + Pip * 2.f + 8.f * Scale;
+	renderer::draw_text(vec2(LabelLeft, Y - renderer::line_height(Size) * 0.5f), Size, text_align::left, Label.c_str(), Theme.Text);
+
+	const float LineLeft = std::round(LabelLeft + renderer::measure_text(Label.c_str(), Size).width() + 10.f * Scale);
+	if (Bounds.right - LineLeft > 8.f * Scale)
+		renderer::draw_filled_rect(rect(LineLeft, Y, Bounds.right, Y + std::max(1.f, std::round(Scale))),
+			UiMix(Opaque(Theme.Panel), Opaque(Theme.Border), 0.7f));
+}
+
 void UiShell::DrawSettings()
 {
 	const UiTheme& Theme = CurrentTheme();
+	const SettingsLayout& L = Settings;
+	const float Hair = std::max(1.f, std::round(Scale));
+	const bool Pointer = MouseInside && !PickerOpen;
 
-	// Flat card: no drop shadow, so the settings read as part of the shell instead of floating above it.
-	// The workspace behind it is darkened to focus the dialog; text is faded to match by the text pass.
-	renderer::draw_filled_rect(rect(0.f, 0.f, ClientSize.x, ClientSize.y), color(0.f, 0.f, 0.f, 0.55f));
-	renderer::draw_filled_rounded_rect(SettingsCard, 14.f * Scale, Opaque(Theme.Panel));
-	renderer::draw_rounded_rect(SettingsCard, 14.f * Scale, 1.f, Theme.Border);
+	// Every surface of the card is opaque (glass alpha would let content show through). Derived
+	// tones come from the live theme so the card follows theme and colour edits immediately.
+	const color Surface = Opaque(Theme.Panel);
+	const color Raised = UiMix(Surface, Opaque(Theme.Text), 0.035f);
+	const color Hover = UiMix(Surface, Opaque(Theme.Text), 0.07f);
+	const color Edge = UiMix(Surface, Opaque(Theme.Border), 0.9f);
+	const color Selected = UiMix(Surface, Opaque(Theme.Accent), 0.14f);
+
+	// Dim what the card belongs to: the anchoring window in overlay mode, the client otherwise.
+	renderer::draw_filled_rounded_rect(L.Scrim, OverlayWindowed ? UiRadius * Scale : 0.f, color(0.f, 0.f, 0.f, 0.45f));
+
+	const float Radius = 8.f * Scale;
+	UiFramedRoundedRect(L.Card, Radius, Hair, Edge, Surface);
+
+	// Header strip with the title and the close button.
+	const rect HeaderFill(L.Header.left + Hair, L.Header.top + Hair, L.Header.right - Hair, L.Header.bottom);
+	renderer::draw_filled_rounded_rect(HeaderFill, Radius - Hair, Opaque(Theme.Header));
+	renderer::draw_filled_rect(rect(HeaderFill.left, HeaderFill.center().y, HeaderFill.right, HeaderFill.bottom), Opaque(Theme.Header));
+	renderer::draw_filled_rect(rect(L.Header.left + Hair, L.Header.bottom - Hair, L.Header.right - Hair, L.Header.bottom), Edge);
 
 	const float TitleSize = UiTitleTextSize * Scale;
-	const float TitleTop = SettingsCard.top + 16.f * Scale;
-	renderer::draw_text(vec2(SettingsCard.left + 20.f * Scale, TitleTop), TitleSize, text_align::left, L"Settings", Theme.Text);
+	const float TitleLeft = L.Header.left + 20.f * Scale;
+	const float TitleTop = L.Header.center().y - renderer::line_height(TitleSize) * 0.5f;
+	renderer::draw_text(vec2(TitleLeft, TitleTop), TitleSize, text_align::left, L"Settings", Theme.Text);
 
-	const bool CloseHover = MouseInside && PointInRect(SettingsClose, Mouse);
+	const float SubtitleSize = 11.f * Scale;
+	const float SubtitleLeft = TitleLeft + renderer::measure_text(L"Settings", TitleSize).width() + 12.f * Scale;
+	renderer::draw_text(vec2(SubtitleLeft, L.Header.center().y - renderer::line_height(SubtitleSize) * 0.5f), SubtitleSize,
+		text_align::left, L"theme, surface and colours", Theme.Muted);
+
+	const bool CloseHover = Pointer && PointInRect(L.Close, Mouse);
 	if (CloseHover)
-		renderer::draw_filled_rounded_rect(SettingsClose, 6.f * Scale, Theme.TabHover);
-	DrawCloseGlyph(SettingsClose, 16.f * Scale, CloseHover ? Theme.Text : Theme.Muted);
+		renderer::draw_filled_rounded_rect(L.Close, 5.f * Scale, Hover);
+	DrawCaptionGlyph(CaptionGlyph::Close, L.Close.center(), CloseHover ? Theme.Text : Theme.Muted);
 
-	const float DividerTop = SettingsCard.top + 58.f * Scale;
-	renderer::draw_filled_rect(rect(SettingsCard.left + 1.f * Scale, DividerTop, SettingsCard.right - 1.f * Scale, DividerTop + Scale), Theme.Border);
-
-	const float LabelSize = 11.f * Scale;
-	const float Left = SettingsCard.left + 20.f * Scale;
-
-	renderer::draw_text(vec2(Left, SettingsCard.top + 74.f * Scale), LabelSize, text_align::left, L"THEME", Theme.Muted);
-
+	// THEME: a two-column grid of chips, each with a miniature of the theme (panel, accent, text).
+	DrawSettingsHeading(L.ThemeHeading, L"Theme", Theme);
 	const std::vector<UiTheme>& Themes = UiThemes();
+	const float ChipText = 12.f * Scale;
 
-	for (size_t Index = 0; Index < ThemeRows.size(); Index++)
+	for (size_t Index = 0; Index < L.Themes.size() && Index < Themes.size(); Index++)
 	{
-		const rect Row = ThemeRows[Index];
-		const bool Hovered = MouseInside && !PickerOpen && PointInRect(Row, Mouse);
-		const bool Selected = static_cast<int>(Index) == ThemeIndex;
+		const rect Chip = L.Themes[Index];
+		const UiTheme& Option = Themes[Index];
+		const bool Active = static_cast<int>(Index) == ThemeIndex;
+		const bool Hovered = Pointer && PointInRect(Chip, Mouse);
 
-		if (Selected)
-			renderer::draw_filled_rounded_rect(Row, 7.f * Scale, Theme.AccentSoft);
-		else if (Hovered)
-			renderer::draw_filled_rounded_rect(Row, 7.f * Scale, Theme.TabHover);
+		UiFramedRoundedRect(Chip, 6.f * Scale, Hair, Active ? Opaque(Theme.Accent) : Edge,
+			Active ? Selected : Hovered ? Hover : Raised);
 
-		if (Selected)
-			renderer::draw_rounded_rect(Row, 7.f * Scale, 1.f * Scale, Theme.Accent);
+		const float SwatchTop = std::round(Chip.center().y - 7.f * Scale);
+		const rect Swatch(Chip.left + 8.f * Scale, SwatchTop, Chip.left + 34.f * Scale, SwatchTop + 14.f * Scale);
+		UiFramedRoundedRect(Swatch, 3.f * Scale, Hair, Opaque(Option.Border), Opaque(Option.Panel));
+		const vec2 Dot(std::round(Swatch.left + 7.f * Scale), std::round(Swatch.center().y));
+		renderer::draw_filled_circle(Dot, 3.f * Scale, Opaque(Option.Accent));
+		renderer::draw_filled_rect(UiSnap(rect(Swatch.left + 13.f * Scale, Dot.y - Hair, Swatch.right - 4.f * Scale, Dot.y + Hair)),
+			Opaque(Option.Text));
 
-		const float RowSize = 12.5f * Scale;
-		const float RowTop = Row.center().y - renderer::line_height(RowSize) * 0.5f;
-
-		if (Index < Themes.size())
-			renderer::draw_text(vec2(Row.left + 10.f * Scale, RowTop), RowSize, text_align::left, Themes[Index].Name,
-				Selected || Hovered ? Theme.Text : Theme.Muted);
-
-		// A plain dot: the old stroked circle sat half outside the fill and left a dark halo at 4 px radius.
-		const vec2 Dot(std::round(Row.right - 13.f * Scale), std::round(Row.center().y));
-		renderer::draw_filled_circle(Dot, 4.f * Scale, Themes[Index].Accent);
+		const std::wstring Name = UiFitText(Option.Name, ChipText, Chip.right - Swatch.right - 18.f * Scale);
+		renderer::draw_text(vec2(Swatch.right + 9.f * Scale, Chip.center().y - renderer::line_height(ChipText) * 0.5f), ChipText,
+			text_align::left, Name.c_str(), Active || Hovered ? Theme.Text : Theme.Muted);
 	}
 
-	renderer::draw_text(vec2(Left, GlassToggle.top - 16.f * Scale), LabelSize, text_align::left, L"GLASS", Theme.Muted);
+	// SURFACE: glass switch, then two sliders that only apply while glass is on.
+	DrawSettingsHeading(L.SurfaceHeading, L"Surface", Theme);
+	const float RowText = 12.5f * Scale;
+	const float ValueText = 11.f * Scale;
 
-	const float ToggleTop = std::round(GlassToggle.center().y - 10.f * Scale);
-	const rect ToggleTrack(GlassToggle.left, ToggleTop, GlassToggle.left + 40.f * Scale, ToggleTop + 20.f * Scale);
-	const float Hair = std::max(1.f, std::round(Scale));
+	renderer::draw_text(vec2(L.GlassRow.left, L.GlassRow.center().y - renderer::line_height(RowText) * 0.5f), RowText,
+		text_align::left, L"Glass background", Theme.Text);
 
+	const rect Track = L.GlassToggle;
 	if (GlassMode)
-		renderer::draw_filled_rounded_rect(ToggleTrack, 10.f * Scale, Theme.Accent);
+		renderer::draw_filled_rounded_rect(Track, Track.height() * 0.5f, Opaque(Theme.Accent));
 	else
-		UiFramedRoundedRect(ToggleTrack, 10.f * Scale, Hair, UiMix(Theme.Border, Theme.Muted, 0.35f), Opaque(Theme.Panel));
+		UiFramedRoundedRect(Track, Track.height() * 0.5f, Hair, UiMix(Edge, Opaque(Theme.Muted), 0.35f), Raised);
 
-	const float KnobX = GlassMode ? ToggleTrack.right - 10.f * Scale : ToggleTrack.left + 10.f * Scale;
-	renderer::draw_filled_circle(vec2(KnobX, ToggleTrack.center().y), 6.f * Scale, GlassMode ? color(1.f, 1.f, 1.f, 1.f) : Theme.Muted);
+	const float KnobX = GlassMode ? Track.right - Track.height() * 0.5f : Track.left + Track.height() * 0.5f;
+	renderer::draw_filled_circle(vec2(KnobX, Track.center().y), 6.f * Scale, GlassMode ? UiInkOn(Theme.Accent) : Theme.Muted);
 
-	const float GlassTextSize = UiBodyTextSize * Scale;
-	const float GlassTextTop = ToggleTrack.center().y - renderer::line_height(GlassTextSize) * 0.5f;
-	renderer::draw_text(vec2(ToggleTrack.right + 12.f * Scale, GlassTextTop), GlassTextSize, text_align::left, L"Glassy background", Theme.Text);
-
-	const float TintTop = GlassSlider.top - 14.f * Scale;
-	renderer::draw_text(vec2(Left, TintTop), LabelSize, text_align::left, L"TINT", Theme.Muted);
-	renderer::draw_text_f(vec2(GlassSlider.right, TintTop), LabelSize, text_align::right, Theme.Muted, L"%.0f%%", GlassTint * 100.f);
-
-	// Same construction as PanelContent sliders: whole-pixel track, knob as a framed disc (two fills).
-	const auto DrawSettingSlider = [&](rect Slider, float Value)
+	const auto SliderRow = [&](rect Row, rect Slider, const wchar_t* Label, float Value, float Fraction)
 	{
+		const color Ink = GlassMode ? Theme.Text : Theme.Muted;
+		const float LabelTop = Row.top + 4.f * Scale;
+		renderer::draw_text(vec2(Row.left, LabelTop), RowText, text_align::left, Label, Ink);
+		renderer::draw_text_f(vec2(Row.right, LabelTop + (renderer::line_height(RowText) - renderer::line_height(ValueText)) * 0.5f),
+			ValueText, text_align::right, Theme.Muted, L"%.0f%%", Value * 100.f);
+
+		// Same construction as PanelContent sliders: whole-pixel track, knob as a framed disc (two fills).
 		const float Y = std::round(Slider.center().y);
-		const float X = Slider.left + Slider.width() * Value;
-		const rect Track(Slider.left, Y - 2.f * Scale, Slider.right, Y + 2.f * Scale);
-		renderer::draw_filled_rounded_rect(Track, 2.f * Scale, UiMix(Theme.Border, Theme.Muted, GlassMode ? 0.12f : 0.f));
+		const float X = Slider.left + Slider.width() * Fraction;
+		const rect Rail(Slider.left, Y - 2.f * Scale, Slider.right, Y + 2.f * Scale);
+		renderer::draw_filled_rounded_rect(Rail, 2.f * Scale, Edge);
 
 		if (GlassMode)
-			renderer::draw_filled_rounded_rect(rect(Track.left, Track.top, X, Track.bottom), 2.f * Scale, Theme.Accent);
+			renderer::draw_filled_rounded_rect(rect(Rail.left, Rail.top, X, Rail.bottom), 2.f * Scale, Opaque(Theme.Accent));
 
-		renderer::draw_filled_circle(vec2(X, Y), 6.f * Scale, Opaque(Theme.Panel));
-		renderer::draw_filled_circle(vec2(X, Y), 4.5f * Scale, GlassMode ? Theme.Accent : Theme.Muted);
+		renderer::draw_filled_circle(vec2(X, Y), 7.f * Scale, Surface);
+		renderer::draw_filled_circle(vec2(X, Y), 5.f * Scale, GlassMode ? Opaque(Theme.Accent) : Theme.Muted);
 	};
 
-	DrawSettingSlider(GlassSlider, std::clamp((GlassTint - 0.12f) / 0.83f, 0.f, 1.f));
+	SliderRow(L.TintRow, L.TintSlider, L"Backdrop tint", GlassTint, std::clamp((GlassTint - 0.12f) / 0.83f, 0.f, 1.f));
+	SliderRow(L.SurfaceRow, L.SurfaceSlider, L"Panel opacity", SurfaceOpacity, std::clamp((SurfaceOpacity - 0.20f) / 0.75f, 0.f, 1.f));
 
-	const float SurfaceTop = SurfaceSlider.top - 14.f * Scale;
-	renderer::draw_text(vec2(Left, SurfaceTop), LabelSize, text_align::left, L"SURFACE", Theme.Muted);
-	renderer::draw_text_f(vec2(SurfaceSlider.right, SurfaceTop), LabelSize, text_align::right, Theme.Muted, L"%.0f%%", SurfaceOpacity * 100.f);
+	// COLORS: one row per theme role; the swatch opens the picker, the hex shows the current value.
+	DrawSettingsHeading(L.ColorHeading, L"Colors", Theme);
 
-	DrawSettingSlider(SurfaceSlider, std::clamp((SurfaceOpacity - 0.20f) / 0.75f, 0.f, 1.f));
-
-	const float ColorLeft = ColorRows.empty() ? SettingsCard.left + 330.f * Scale : ColorRows.front().left;
-	renderer::draw_text(vec2(ColorLeft, SettingsCard.top + 74.f * Scale), LabelSize, text_align::left, L"COLORS", Theme.Muted);
-
-	for (size_t Index = 0; Index < ColorRows.size() && Index < sizeof(ColorRoles) / sizeof(ColorRoles[0]); Index++)
+	for (size_t Index = 0; Index < L.Colors.size() && Index < sizeof(ColorRoles) / sizeof(ColorRoles[0]); Index++)
 	{
-		const rect Row = ColorRows[Index];
-		const bool Hovered = MouseInside && !PickerOpen && PointInRect(Row, Mouse);
+		const rect Row = L.Colors[Index];
+		const bool Editing = PickerOpen && PickerRole == static_cast<int>(Index);
+		const bool Hovered = Pointer && PointInRect(Row, Mouse);
 
-		if (Hovered)
-			renderer::draw_filled_rounded_rect(Row, 6.f * Scale, Theme.TabHover);
+		if (Editing || Hovered)
+			renderer::draw_filled_rounded_rect(Row, 5.f * Scale, Editing ? Selected : Hover);
 
-		const float RowSize = UiBodyTextSize * Scale;
-		const float RowTop = Row.center().y - renderer::line_height(RowSize) * 0.5f;
-		renderer::draw_text(vec2(Row.left + 8.f * Scale, RowTop), RowSize, text_align::left, ColorRoles[Index].Name, Theme.Text);
+		const float TextTop = Row.center().y - renderer::line_height(RowText) * 0.5f;
+		renderer::draw_text(vec2(Row.left + 8.f * Scale, TextTop), RowText, text_align::left, ColorRoles[Index].Name, Theme.Text);
 
 		const color Value = ThemeBase.*(ColorRoles[Index].Field);
-		const rect Swatch = UiSnap(rect(Row.right - 30.f * Scale, Row.center().y - 9.f * Scale, Row.right - 6.f * Scale, Row.center().y + 9.f * Scale));
-		UiFramedRoundedRect(Swatch, 5.f * Scale, std::max(1.f, std::round(Scale)), Hovered ? Theme.Accent : Theme.Border, Value);
+		const rect Swatch = UiSnap(rect(Row.right - 34.f * Scale, Row.center().y - 7.f * Scale, Row.right - 8.f * Scale, Row.center().y + 7.f * Scale));
+		UiFramedRoundedRect(Swatch, 4.f * Scale, Hair, Editing || Hovered ? Opaque(Theme.Accent) : Edge, Value);
+
+		wchar_t Hex[16];
+		swprintf(Hex, 16, L"#%02X%02X%02X",
+			static_cast<int>(std::clamp(Value.r, 0.f, 1.f) * 255.f + 0.5f),
+			static_cast<int>(std::clamp(Value.g, 0.f, 1.f) * 255.f + 0.5f),
+			static_cast<int>(std::clamp(Value.b, 0.f, 1.f) * 255.f + 0.5f));
+		renderer::draw_text(vec2(Swatch.left - 10.f * Scale, Row.center().y - renderer::line_height(ValueText) * 0.5f), ValueText,
+			text_align::right, Hex, Theme.Muted);
 	}
 
-	if (!ColorRows.empty())
-	{
-		renderer::draw_text(vec2(ColorLeft, ColorRows.back().bottom + 8.f * Scale), 11.f * Scale, text_align::left,
-			L"Click a swatch to open the color picker.", Theme.Muted);
-	}
+	// Reset returns every role to the theme the edits started from; inert until a colour changes.
+	const bool Edited = ThemeIndex < 0;
+	const bool ResetHover = Edited && Pointer && PointInRect(L.Reset, Mouse);
+	UiFramedRoundedRect(L.Reset, 6.f * Scale, Hair, Edge, ResetHover ? Hover : Raised);
+
+	const color ResetInk = Edited ? (ResetHover ? Theme.Text : UiMix(Theme.Muted, Theme.Text, 0.5f)) : WithAlpha(Theme.Muted, 0.55f);
+	const float IconSize = 12.f * Scale;
+	const float ResetText = 12.f * Scale;
+	const float ContentWidth = IconSize + 7.f * Scale + renderer::measure_text(L"Reset colors", ResetText).width();
+	const float ContentLeft = std::round(L.Reset.center().x - ContentWidth * 0.5f);
+	DrawUiIcon(UiIcon::Refresh, rect(ContentLeft, L.Reset.center().y - IconSize * 0.5f, ContentLeft + IconSize, L.Reset.center().y + IconSize * 0.5f),
+		ResetInk, 1.3f * Scale);
+	renderer::draw_text(vec2(ContentLeft + IconSize + 7.f * Scale, L.Reset.center().y - renderer::line_height(ResetText) * 0.5f), ResetText,
+		text_align::left, L"Reset colors", ResetInk);
 }
 
 void UiShell::DrawGear(vec2 Center, float Radius, color Tint)
@@ -3469,6 +3707,89 @@ void UiShell::StartContainerDrag(int Container, vec2 Point)
 	Drag.StartBounds = Workspace.Containers[Container].Bounds;
 }
 
+void UiShell::ToggleMaximizeGroup(int Group)
+{
+	if (Group < 0 || Group >= static_cast<int>(Workspace.Groups.size()) || !Workspace.Groups[Group].InUse)
+		return;
+
+	GroupItem& Item = Workspace.Groups[Group];
+	const rect Current = Item.AnimRemaining > 0.f ? Item.TargetBounds : Item.Bounds;
+
+	if (Item.Maximized)
+	{
+		Item.Maximized = false;
+		Item.Collapsed = false;
+		Workspace.AnimateGroupTo(Group, Item.RestoreBounds);
+		return;
+	}
+
+	// Maximizing a collapsed window restores the height it had before collapsing on the way back.
+	Item.RestoreBounds = Item.Collapsed
+		? rect(Current.left, Current.top, Current.right, Current.top + Item.ExpandedHeight)
+		: Current;
+	Item.Collapsed = false;
+	Item.Maximized = true;
+	Workspace.MoveGroupToFront(Group);
+	Workspace.AnimateGroupTo(Group, WorkspaceRect);
+}
+
+void UiShell::ToggleCollapseGroup(int Group)
+{
+	if (Group < 0 || Group >= static_cast<int>(Workspace.Groups.size()) || !Workspace.Groups[Group].InUse)
+		return;
+
+	GroupItem& Item = Workspace.Groups[Group];
+	const rect Current = Item.AnimRemaining > 0.f ? Item.TargetBounds : Item.Bounds;
+
+	if (Item.Collapsed)
+	{
+		Item.Collapsed = false;
+		Workspace.AnimateGroupTo(Group, rect(Current.left, Current.top, Current.right, Current.top + Item.ExpandedHeight));
+		return;
+	}
+
+	// Collapsed windows keep their header (tabs, buttons) and the status strip under it.
+	Item.ExpandedHeight = Current.height();
+	Item.CollapsedHeight = std::round((UiHeaderHeight + UiFooterHeight) * Scale);
+	Item.Collapsed = true;
+	Workspace.AnimateGroupTo(Group, rect(Current.left, Current.top, Current.right, Current.top + Item.CollapsedHeight));
+}
+
+void UiShell::CloseWindowGroup(int Group)
+{
+	if (Group < 0 || Group >= static_cast<int>(Workspace.Groups.size()) || !Workspace.Groups[Group].InUse)
+		return;
+
+	// A torn-off window hands its tabs back to the topmost other window, so closing it never loses a
+	// page. Closing the last window closes the overlay itself.
+	int Target = -1;
+
+	for (int Ref : Workspace.WindowOrder)
+	{
+		if (IsContainerWindow(Ref))
+		{
+			const int First = Workspace.FirstGroupInContainer(ContainerFromWindowRef(Ref));
+			if (First >= 0)
+				Target = First;
+		}
+		else if (Ref != Group && Ref >= 0 && Ref < static_cast<int>(Workspace.Groups.size()) && Workspace.Groups[Ref].InUse)
+		{
+			Target = Ref;
+		}
+	}
+
+	if (Target >= 0)
+	{
+		Workspace.DockGroup(Group, Target, DockZone::Center);
+		ActiveGroup = Target;
+		return;
+	}
+
+	const std::function<void()> Close = OverlayClose;
+	if (Close)
+		Close();
+}
+
 void UiShell::HandleGroupPress(int GroupIndex, vec2 Point, bool Floating)
 {
 	GroupItem& Item = Workspace.Groups[GroupIndex];
@@ -3491,6 +3812,22 @@ void UiShell::HandleGroupPress(int GroupIndex, vec2 Point, bool Floating)
 		{
 			DebugRects = !DebugRects;
 			Drag = DragInfo{};
+			return;
+		}
+
+		const auto Pressed = [&](int Slot) { return PointInRect(OverlayButtonRect(GroupIndex, Slot), Point); };
+
+		if (Pressed(0) || Pressed(1) || Pressed(2))
+		{
+			Drag = DragInfo{};
+
+			if (Pressed(0))
+				CloseWindowGroup(GroupIndex);
+			else if (Pressed(1))
+				ToggleMaximizeGroup(GroupIndex);
+			else
+				ToggleCollapseGroup(GroupIndex);
+
 			return;
 		}
 	}
@@ -3525,6 +3862,13 @@ void UiShell::HandleGroupPress(int GroupIndex, vec2 Point, bool Floating)
 		const int Edge = ResizeEdgeAt(WindowBounds, Point);
 		if (Edge != 0)
 		{
+			// A manual resize ends maximize and collapse: the user owns the size again.
+			if (!InContainer)
+			{
+				Item.Maximized = false;
+				Item.Collapsed = false;
+			}
+
 			Drag = DragInfo{};
 			Drag.Kind = InContainer ? 6 : 4;
 			Drag.Group = InContainer ? -1 : GroupIndex;
@@ -3988,18 +4332,14 @@ void UiShell::OnMouseMove(vec2 Point)
 
 	if (DraggingSurface && SettingsOpen)
 	{
-		const float Width = std::max(1.f, SurfaceSlider.width());
-		const float Fraction = std::clamp((Point.x - SurfaceSlider.left) / Width, 0.f, 1.f);
-		SurfaceOpacity = 0.20f + Fraction * 0.75f;
+		SurfaceOpacity = 0.20f + SliderFraction(Settings.SurfaceSlider, Point.x) * 0.75f;
 		ApplyGlass();
 		return;
 	}
 
 	if (DraggingGlass && SettingsOpen)
 	{
-		const float Width = std::max(1.f, GlassSlider.width());
-		const float Fraction = std::clamp((Point.x - GlassSlider.left) / Width, 0.f, 1.f);
-		GlassTint = 0.12f + Fraction * 0.83f;
+		GlassTint = 0.12f + SliderFraction(Settings.TintSlider, Point.x) * 0.83f;
 		ApplyGlass();
 		return;
 	}
@@ -4103,6 +4443,10 @@ void UiShell::OnMouseDown(vec2 Point)
 		}
 	}
 
+	// Popups go first: choosing a suggestion must not blur the input that owns it.
+	if (HandleContentOverlay(Point))
+		return;
+
 	ClearContentFocus();
 	TooltipDismissed = true;
 
@@ -4160,7 +4504,7 @@ void UiShell::OnMouseDown(vec2 Point)
 			return;
 
 		// An outside click inside the settings card falls through so another swatch or row reacts immediately.
-		if (!PointInRect(SettingsCard, Point))
+		if (!PointInRect(Settings.Card, Point))
 		{
 			SettingsOpen = false;
 			return;
@@ -4169,73 +4513,63 @@ void UiShell::OnMouseDown(vec2 Point)
 
 	if (SettingsOpen)
 	{
-		if (PointInRect(SettingsClose, Point))
+		const SettingsLayout& L = Settings;
+
+		if (PointInRect(L.Close, Point) || !PointInRect(L.Card, Point))
 		{
 			SettingsOpen = false;
 			return;
 		}
 
-		if (PointInRect(GlassToggle, Point))
+		if (PointInRect(L.GlassRow, Point))
 		{
 			GlassMode = !GlassMode;
 			ApplyGlass();
 			return;
 		}
 
-		const rect SliderHit(GlassSlider.left - 8.f * Scale, GlassSlider.top - 8.f * Scale,
-			GlassSlider.right + 8.f * Scale, GlassSlider.bottom + 8.f * Scale);
-
-		if (PointInRect(SliderHit, Point))
+		// Slider rows react anywhere on the row (label line included); they are inert while glass is off.
+		if (GlassMode && PointInRect(L.TintRow, Point))
 		{
 			DraggingGlass = true;
 			DraggingSurface = false;
-			const float Width = std::max(1.f, GlassSlider.width());
-			const float Fraction = std::clamp((Point.x - GlassSlider.left) / Width, 0.f, 1.f);
-			GlassTint = 0.12f + Fraction * 0.83f;
+			GlassTint = 0.12f + SliderFraction(L.TintSlider, Point.x) * 0.83f;
 			ApplyGlass();
 			return;
 		}
 
-		const rect SurfaceHit(SurfaceSlider.left - 8.f * Scale, SurfaceSlider.top - 8.f * Scale,
-			SurfaceSlider.right + 8.f * Scale, SurfaceSlider.bottom + 8.f * Scale);
-
-		if (PointInRect(SurfaceHit, Point))
+		if (GlassMode && PointInRect(L.SurfaceRow, Point))
 		{
 			DraggingSurface = true;
 			DraggingGlass = false;
-			const float Width = std::max(1.f, SurfaceSlider.width());
-			const float Fraction = std::clamp((Point.x - SurfaceSlider.left) / Width, 0.f, 1.f);
-			SurfaceOpacity = 0.20f + Fraction * 0.75f;
+			SurfaceOpacity = 0.20f + SliderFraction(L.SurfaceSlider, Point.x) * 0.75f;
 			ApplyGlass();
 			return;
 		}
 
-		for (size_t Index = 0; Index < ThemeRows.size(); Index++)
+		for (size_t Index = 0; Index < L.Themes.size(); Index++)
 		{
-			if (!PointInRect(ThemeRows[Index], Point))
-				continue;
-
-			SetTheme(static_cast<int>(Index));
-			return;
+			if (PointInRect(L.Themes[Index], Point))
+			{
+				SetTheme(static_cast<int>(Index));
+				return;
+			}
 		}
 
-		for (size_t Index = 0; Index < ColorRows.size(); Index++)
+		for (size_t Index = 0; Index < L.Colors.size(); Index++)
 		{
-			if (!PointInRect(ColorRows[Index], Point))
-				continue;
-
-			OpenPicker(static_cast<int>(Index));
-			return;
+			if (PointInRect(L.Colors[Index], Point))
+			{
+				OpenPicker(static_cast<int>(Index));
+				return;
+			}
 		}
 
-		if (!PointInRect(SettingsCard, Point))
-			SettingsOpen = false;
+		if (ThemeIndex < 0 && PointInRect(L.Reset, Point))
+			SetTheme(ThemeOrigin);
 
 		return;
 	}
-
-	if (HandleContentOverlay(Point))
-		return;
 
 	if (!OverlayWindowed && PointInRect(SettingsButton, Point))
 	{
@@ -4682,11 +5016,7 @@ void UiShell::OnKeyDown(int Key)
 
 		if (Content && IsPanelActive(FocusedPanel) && Content->OnKey(Key))
 		{
-			InputCaretTimer = 0.f;
-			InputCaretVisible = true;
-
-			if (!Content->HasFocus())
-				FocusedPanel = -1;
+			TrackOpenDropdown(FocusedPanel);
 
 			return;
 		}
@@ -4738,11 +5068,7 @@ void UiShell::OnChar(wchar_t Char)
 		if (Content && IsPanelActive(FocusedPanel))
 		{
 			Content->OnChar(Char);
-			InputCaretTimer = 0.f;
-			InputCaretVisible = true;
-
-			if (!Content->HasFocus())
-				FocusedPanel = -1;
+			TrackOpenDropdown(FocusedPanel);
 
 			return;
 		}
@@ -4855,4 +5181,43 @@ LRESULT UiShell::HitTest(vec2 Point) const
 	}
 
 	return HTCLIENT;
+}
+
+bool UiShell::IsOverSurface(vec2 Point) const
+{
+	const rect Client(0.f, 0.f, ClientSize.x, ClientSize.y);
+
+	if (!Ready || !PointInRect(Client, Point))
+		return false;
+
+	if (!OverlayWindowed)
+		return true;
+
+	// An interaction in progress keeps the pointer wherever it goes; a modal closes on outside clicks.
+	if (Drag.Kind != 0 || ContentDragPanel >= 0 || SearchDragging || DraggingGlass || DraggingSurface ||
+		DraggingPickerSv || DraggingPickerHue || ModalOpen())
+		return true;
+
+	if (SearchPopupOpen() && PointInRect(SearchPopupRect(), Point))
+		return true;
+
+	if (OpenDropPanel >= 0 && OpenDropPanel < static_cast<int>(PanelContents.size()) && IsPanelActive(OpenDropPanel))
+	{
+		if (const PanelContent* Content = PanelContents[OpenDropPanel].get())
+		{
+			if (PointInRect(Content->DropdownPopup(OpenDropNode, Client), Point))
+				return true;
+		}
+	}
+
+	if (Workspace.GroupAt(Point) >= 0)
+		return true;
+
+	for (const ContainerItem& Container : Workspace.Containers)
+	{
+		if (Container.InUse && PointInRect(Container.Bounds, Point))
+			return true;
+	}
+
+	return false;
 }

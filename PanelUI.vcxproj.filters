@@ -27,6 +27,12 @@
     <ClInclude Include="include\ui.h">
       <Filter>Public Headers</Filter>
     </ClInclude>
+    <ClInclude Include="include\command_palette.h">
+      <Filter>Public Headers</Filter>
+    </ClInclude>
+    <ClInclude Include="include\components.h">
+      <Filter>Public Headers</Filter>
+    </ClInclude>
     <ClInclude Include="include\graphics.hpp">
       <Filter>Vendored</Filter>
     </ClInclude>
@@ -39,6 +45,12 @@
       <Filter>Source</Filter>
     </ClCompile>
     <ClCompile Include="src\ui.cpp">
+      <Filter>Source</Filter>
+    </ClCompile>
+    <ClCompile Include="src\command_palette.cpp">
+      <Filter>Source</Filter>
+    </ClCompile>
+    <ClCompile Include="src\components.cpp">
       <Filter>Source</Filter>
     </ClCompile>
   </ItemGroup>

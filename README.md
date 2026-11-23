@@ -174,6 +174,9 @@ UiShell (ui.h/ui.cpp)            window chrome, dock model owner, tabs, drag/doc
    - `DrawTextLine()` emits per-character runs when a string intersects a cut. Route **all** text
      through it; do not call `renderer::draw_text` directly in a widget branch.
    - `DrawTextNode(..., rect Visible)` culls nodes wholly outside the group viewport.
+   - `UiNode::Paint` callbacks may call `renderer::draw_text` directly. The shell sets the same
+     cuts before the shape pass, and a painter whose bounds are covered runs once per uncovered piece
+     (`PanelContent::VisiblePieces`), so its glyphs are cut like widget text.
    If you add an overlay surface, add it to `UiShell::BuildOccluders()` **and** keep its shape opaque
    (`Opaque(Theme.X)`), otherwise content text shows through it. Conversely, register an occluder only
    while that surface is actually painted in the same frame: `DrawDragOverlay` draws the tab ghost only
@@ -210,6 +213,123 @@ UiShell (ui.h/ui.cpp)            window chrome, dock model owner, tabs, drag/doc
     `UiTabCloseInset`).
 13. **The shell requests 8x MSAA** (`UiShell::Initialize`). At 4x a 2-3 px radius (track caps,
     scrollbar ends, grip dots) rasterises as a notch or nub. Keep thin pills at least 6 px wide.
+
+## Command palette (CLI autocomplete)
+
+`include/command_palette.h` provides a reusable CLI-style command field. It is one `Input`; the
+framework gives every `Input` two optional overlays, so the palette needs no helper nodes:
+
+- **suggestions**: an `Input` with `Options` (plus `OptionDetails`/`OptionMeta`/`OptionIcons`) is its
+  own popup while `Open`. `PanelContent::OnKey` routes Up/Down, Tab/Enter (accept → `OnSelect`) and
+  Escape (close) to it; losing focus closes it. The shell draws and hit-tests it like a `Dropdown`.
+- **hint**: `UiNode::Hint` is a list of `UiHintRun { Text, Tone }` drawn as a tooltip above the
+  focused field (`Muted` context, `Normal` upcoming, `Active` highlighted). It stacks on the far side
+  of an open popup and drops below the field when there is no room above.
+
+`CommandPaletteMode::Popup` (default) uses the suggestion popup; `CommandPaletteMode::Inline` puts
+the same completions in a `ListBox` under the field. Both show the same hint.
+
+```cpp
+CommandPalette Palette;
+
+Palette.Build(Content, Card, {
+    { L"open ",   L"open <panel>", L"local", UiIcon::Search,
+        { UiCommandArg(L"panel", L"panel", L"target page", { L"overview", L"team" }) } },
+    { L"deploy ", L"deploy <service> to <env>", L"admin", UiIcon::Play,
+        { UiCommandArg(L"service", L"service", L"target service"),
+          UiCommandArg(L"env", L"choice", L"target environment", { L"dev", L"prod" }) } },
+    { L"status",  L"show workspace status", L"local", UiIcon::Info },
+}, [](const std::wstring& Command) { Run(Command); });
+
+// Same data, always-visible list instead of a popup:
+Inline.Build(Content, Card, Items, Submit, L"type a command...", CommandPaletteMode::Inline);
+```
+
+Behavior:
+
+- clicking the field lists every command; typing filters by command prefix (`d` -> `deploy`, `docs`);
+- once a command is recognised (typed in full, or followed by a space) the tooltip shows its
+  signature: `deploy <service: service> <environment: choice>  target service`, with the argument
+  being typed highlighted, the next one in normal ink and that argument's description at the end;
+  after the last argument it reads `Enter to run`;
+- in argument mode the completions are the current argument's `Choices`, filtered by the token being
+  typed; accepting one fills it in (plus a space when more arguments follow, which reopens the list);
+  free-text arguments show no list, only the tooltip;
+- a single completion that already equals what was typed is hidden, so Enter submits directly;
+- commands without explicit `Args` derive them from the `<name>` placeholders in `Usage`.
+
+Keys: Enter, Escape and Tab are handled on `WM_KEYDOWN` (`OnKey`) only. Their `WM_CHAR` echoes are
+ignored by inputs; handling both made one Enter accept a suggestion and then submit, and one Escape
+close the list and then blur the field. Clicks: the shell routes a popup click before clearing
+content focus (accepting a row keeps the field focused); a click on the owning input keeps the list;
+any other click closes it and still reaches the clicked control. The demo's **Palette** page shows
+both modes side by side. `PanelUI.Tests` covers filtering, keyboard accept without double submit,
+hint tones per argument slot, tooltip placement, choice completion, focus retention and the inline
+list.
+
+## Host configurations
+
+| | window | overlay |
+|---|---|---|
+| shell setup | `UiShell::Initialize(hwnd)` | `UiShell::InitializeExternal(hwnd, scale, /*Windowed*/ true)` |
+| chrome | app bar, window controls, docking, New Panel | floating windows only; each header carries search, layout, settings and minimize / maximize / close (narrow headers keep just the three window buttons) |
+| window | normal app window, DWM backdrop, `HitTest` resize/caption | host-owned; the shell never touches its backdrop or non-client area |
+| pixels outside the UI | workspace fill | transparent (the renderer's DirectComposition surface is premultiplied and cleared to alpha 0) |
+| pointer outside the UI | handled | host makes it click-through when `UiShell::IsOverSurface(point)` is false |
+
+Desktop overlay recipe (what `PanelUIDemo --mode=overlay` does): a monitor-sized
+`WS_POPUP` with `WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`,
+`SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA)`, and once per frame toggle `WS_EX_TRANSPARENT`
+from `IsOverSurface` at the cursor (keep it off while the window holds capture). For an in-game hook,
+create the renderer with `renderer::create_external` and call `renderer::set_external_target` before
+each `Frame()`; the shell setup is the same.
+
+`PanelUIDemo.exe --mode=overlay` (default) or `--mode=window`; `--page=N` (0-10) opens a page and
+`--style=N` applies a theme. Escape goes to the focused control (closing a popup, leaving a field);
+the overlay closes from the close button of its last window.
+
+Overlay window buttons: **minimize** collapses the window to its header and status strip (the button
+turns into an expand chevron), **maximize** fills the work area and restores the previous bounds,
+**close** on a torn-off window hands its tabs back to another window, and on the last window calls
+the overlay close handler. The state lives on `GroupItem` (`Collapsed`, `Maximized`, restore
+bounds), so a recycled group id never inherits it; a manual edge resize clears it. Button rects,
+the search field and the space the tab row reserves all derive from one set of header metrics
+(`HeaderSlotRight` / `HeaderControlsWidth` in ui.cpp), so tabs can no longer run under the search
+field. Tab labels keep equal side insets: the inset shrinks to half before characters go, and only
+then does the label end in an ellipsis; tab widths shrink widest-first so short titles stay whole.
+
+## Components and theming
+
+`include/components.h` holds the composite pieces the demo pages are built from: `UiCard`,
+`UiCardHeading`, `UiSwitchRow`, `UiStatTile`, `UiSearchList` (search input + filtered list + count),
+plus `UiPaintPill` / `UiPaintRing` for custom painters. They resolve every colour from the theme
+passed at paint time (`UiThemeColor(Theme, Role)`), so they follow theme switches, glass and colour
+edits like the built-in widgets.
+
+`UiSearchListState` owns the item list, the filtered view, the query and the selection; the caller
+keeps it alive with the panel. `UiSearchList` builds the nodes and wires the edits, `SetItems` /
+`SetQuery` re-filter, and `Current()` returns the selected entry.
+
+Pages are self-contained: `UiCard` sets `Clip`, so children cannot paint outside their card, and a
+flow row that does not fit shrinks its auto-sized children (buttons end their labels in an ellipsis)
+instead of running under the next container. Scrolling containers are exempt: they keep their content
+width and scroll.
+
+
+Theming rules for anything drawn by the library:
+
+- no literal colours except fully transparent fills and the debug overlay legend; derive tones with
+  `UiMix` from theme roles;
+- ink on a solid accent or danger fill (check marks, checked toggle knobs, the active overlay tab, the
+  close button's hover) uses `UiInkOn(Fill)`, which picks near-black or white by luminance;
+- surfaces are flat: no glows, drop shadows or sheens. Overlays separate by an opaque fill and a 1 px
+  outline; floating windows by their outline;
+- buttons size from the label as painted (uppercased) plus the icon at the button's height.
+
+The settings card (gear button) is laid out once per frame into `UiShell::Settings` and both the
+painter and the click handlers read those rects. In overlay mode it centres on the window that
+opened it and dims only that window. **Reset colors** returns every role to the theme the edits
+started from.
 
 ## Icons and images
 

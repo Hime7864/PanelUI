@@ -33,6 +33,7 @@ namespace
 #define CHECK(expression) do { if (!(expression)) fail(__FILE__, __LINE__, #expression); } while (false)
 
 	UiShell Ui;
+	HWND g_window = nullptr;
 
 	constexpr int client_width = 900;
 	constexpr int client_height = 700;
@@ -711,6 +712,376 @@ namespace
 		DeleteFileW(path.c_str());
 	}
 
+	std::wstring active_hint(const UiNode& field)
+	{
+		for (const UiHintRun& run : field.Hint)
+		{
+			if (run.Tone == UiHintTone::Active)
+				return run.Text;
+		}
+		return std::wstring();
+	}
+
+	void command_palette_filters_and_accepts_keyboard(const probe&)
+	{
+		PanelContent content;
+		const int root = content.Init(UiFlow::Vertical, 0.f, 0.f);
+
+		std::vector<UiCommandItem> items;
+		items.push_back({ L"say ", L"chat <text>", L"client", UiIcon::Search });
+		items.push_back({ L"tp_out_test", L"teleport-out effect on sender", L"client", UiIcon::Play });
+		items.push_back({ L"cheats 1", L"enable host cheats", L"host", UiIcon::Warning });
+		items.push_back({ L"cheats 0", L"disable host cheats", L"host", UiIcon::Warning });
+		items.push_back({ L"create_object_from_resources ", L"spawn <Resources path> at aim", L"host", UiIcon::File });
+		items.push_back({ L"create_object_from_address ", L"spawn <Addressables address> at aim", L"host", UiIcon::File });
+
+		int submits = 0;
+		std::wstring submitted;
+		CommandPalette palette;
+		palette.Build(content, root, items, [&](const std::wstring& value) { submits++; submitted = value; });
+		content.Layout(rect(0.f, 0.f, 600.f, 420.f), 1.f);
+
+		int drag_node = -1;
+		int drag_kind = 0;
+		const int input = palette.InputNode();
+		CHECK(content.OnMouseDown(content.Node(input).Bounds.center(), drag_node, drag_kind));
+		CHECK(content.OpenNode() == input);
+		CHECK(content.Node(input).Options.size() == items.size());
+		CHECK(content.Node(input).Hint.empty());
+
+		CHECK(content.OnChar(L'c'));
+		CHECK(content.Node(input).Options.size() == 4);
+		CHECK(content.Node(input).Options[0] == L"cheats 1");
+
+		CHECK(content.OnKey(VK_DOWN));
+		CHECK(content.Node(input).Selected == 1);
+		CHECK(content.OnKey(VK_RETURN));
+		CHECK(content.Node(input).Text == L"cheats 0");
+		CHECK(!content.Node(input).Open);
+		CHECK(!content.Node(input).Hint.empty());
+
+		// The WM_CHAR echo of that Enter must not submit (it used to accept, then submit).
+		CHECK(content.OnChar(L'\r'));
+		CHECK(submits == 0);
+		CHECK(content.FocusedNode() == input);
+
+		CHECK(content.OnKey(VK_RETURN));
+		CHECK(submits == 1 && submitted == L"cheats 0");
+	}
+
+	void command_palette_hint_tracks_arguments(const probe&)
+	{
+		PanelContent content;
+		const int root = content.Init(UiFlow::Vertical, 60.f, 0.f);
+
+		std::vector<UiCommandItem> items;
+		items.push_back({ L"open ", L"open <panel>", L"local", UiIcon::Search,
+			{ UiCommandArg(L"panel", L"panel", L"target page", { L"overview", L"team", L"deploy" }) } });
+		items.push_back({ L"deploy ", L"deploy <service> <environment>", L"admin", UiIcon::Play,
+			{ UiCommandArg(L"service", L"service", L"target service"),
+			  UiCommandArg(L"environment", L"choice", L"target environment", { L"dev", L"staging", L"prod" }) } });
+		items.push_back({ L"status", L"show workspace status", L"local", UiIcon::Info });
+
+		CommandPalette palette;
+		palette.Build(content, root, items, [](const std::wstring&) {});
+		const rect area(0.f, 0.f, 600.f, 420.f);
+		content.Layout(area, 1.f);
+
+		int drag_node = -1;
+		int drag_kind = 0;
+		const int input = palette.InputNode();
+		const rect field = content.Node(input).Bounds;
+		CHECK(content.OnMouseDown(field.center(), drag_node, drag_kind));
+
+		// Command recognised + space: the tooltip highlights the slot, the popup offers its values.
+		for (wchar_t character : std::wstring(L"open "))
+			CHECK(content.OnChar(character));
+
+		CHECK(active_hint(content.Node(input)) == L"<panel: panel>");
+		CHECK(content.Node(input).Open);
+		CHECK(content.Node(input).Options.size() == 3);
+		CHECK(content.Node(input).OptionMeta[0] == L"panel");
+
+		// The tooltip sits above the field and clear of the popup under it.
+		const rect hint = content.InputHintRect(input, area);
+		const rect popup = content.DropdownPopup(input, area);
+		CHECK(hint.height() > 0.f && hint.bottom <= field.top && hint.top >= area.top);
+		CHECK(popup.top >= field.bottom);
+
+		// Escape closes the list but keeps the field; its WM_CHAR echo must not blur it either.
+		CHECK(content.OnKey(VK_ESCAPE));
+		CHECK(!content.Node(input).Open);
+		CHECK(content.OnChar(27));
+		CHECK(content.FocusedNode() == input);
+
+		CHECK(content.OnChar(L't'));
+		CHECK(content.Node(input).Options.size() == 1 && content.Node(input).Options[0] == L"team");
+		CHECK(content.OnKey(VK_TAB));
+		CHECK(content.Node(input).Text == L"open team");
+		CHECK(!content.Node(input).Open);
+		CHECK(content.FocusedNode() == input);
+
+		// Free-text slot: no list, the tooltip shows the current and next argument types.
+		content.Node(input).Text = L"deploy ";
+		palette.Refresh(content);
+		CHECK(content.Node(input).Options.empty());
+		CHECK(active_hint(content.Node(input)) == L"<service: service>");
+		CHECK(content.Node(input).Hint.size() >= 3);
+		CHECK(content.Node(input).Hint[2].Text == L"<environment: choice>");
+		CHECK(content.Node(input).Hint[2].Tone == UiHintTone::Normal);
+
+		content.Node(input).Text = L"deploy api ";
+		palette.Refresh(content);
+		CHECK(active_hint(content.Node(input)) == L"<environment: choice>");
+		CHECK(content.Node(input).Options.size() == 3);
+		content.SelectOption(input, 1);
+		CHECK(content.Node(input).Text == L"deploy api staging");
+		CHECK(!content.Node(input).Open);
+		CHECK(content.FocusedNode() == input);
+
+		content.Node(input).Text = L"deploy api staging ";
+		palette.Refresh(content);
+		CHECK(active_hint(content.Node(input)).empty());
+		CHECK(content.Node(input).Hint.back().Text == L"Enter to run");
+
+		// A complete exact command needs no list: Enter goes straight to submit.
+		content.Node(input).Text = L"status";
+		palette.Refresh(content);
+		CHECK(content.Node(input).Options.empty());
+	}
+
+	void command_palette_inline_lists_completions(const probe&)
+	{
+		PanelContent content;
+		const int root = content.Init(UiFlow::Vertical, 0.f, 0.f);
+
+		std::vector<UiCommandItem> items;
+		items.push_back({ L"open ", L"open <panel>", L"local", UiIcon::Search,
+			{ UiCommandArg(L"panel", L"panel", L"target page", { L"overview", L"team" }) } });
+		items.push_back({ L"status", L"show workspace status", L"local", UiIcon::Info });
+
+		CommandPalette palette;
+		palette.Build(content, root, items, [](const std::wstring&) {},
+			L"type a command...", CommandPaletteMode::Inline);
+		content.Layout(rect(0.f, 0.f, 600.f, 420.f), 1.f);
+
+		const int input = palette.InputNode();
+		const int list = palette.ListNode();
+		CHECK(list >= 0);
+		CHECK(content.Node(list).Options.size() == 2);
+
+		content.Node(input).Text = L"open ";
+		palette.Refresh(content);
+		CHECK(content.Node(input).Options.empty());
+		CHECK(content.OpenNode() < 0);
+		CHECK(active_hint(content.Node(input)) == L"<panel: panel>");
+		CHECK(content.Node(list).Options.size() == 2);
+		CHECK(content.Node(list).Options[0].find(L"overview") != std::wstring::npos);
+
+		const std::function<void(int)> select = content.Node(list).OnSelect;
+		CHECK(select);
+		select(1);
+		CHECK(content.Node(input).Text == L"open team");
+		CHECK(content.FocusedNode() == input);
+	}
+
+	// Overlay chrome: minimize collapses the floating window to its header strip, maximize fills the
+	// work area, and closing the last window asks the host to close. Observed through IsOverSurface,
+	// the same query an overlay host uses for click-through.
+	void overlay_window_buttons_minimize_maximize_close(const probe&)
+	{
+		UiShell overlay;
+		bool closed = false;
+
+		UiPanelInit main;
+		main.Title = L"Main";
+		main.Floating = true;
+		main.FloatBounds = rect(100.f, 100.f, 700.f, 500.f);
+		main.Build = [](PanelContent& content) { build_panel(content, color(0.2f, 0.4f, 0.8f), L"MAIN"); };
+
+		overlay.SetStartupLayout({ main });
+		overlay.SetOverlayCloseHandler([&closed] { closed = true; });
+		overlay.InitializeExternal(g_window, 1.f, true);
+		overlay.SetExternalSize(static_cast<float>(client_width), static_cast<float>(client_height));
+
+		// Animations run on real frame time (0.22 s); give them a few hundred milliseconds.
+		const auto settle = [&overlay]
+		{
+			for (int i = 0; i < 24; i++)
+			{
+				overlay.Frame();
+				Sleep(16);
+			}
+		};
+		const auto click_at = [&overlay](vec2 point)
+		{
+			overlay.OnMouseMove(point);
+			overlay.OnMouseDown(point);
+			overlay.OnMouseUp(point);
+		};
+
+		settle();
+
+		// Header buttons sit right to left from the window edge: close, maximize, minimize (24 px
+		// each, 2 px apart, 6 px from the edge), centred on the 36 px header.
+		const vec2 minimize(630.f, 118.f);
+		const vec2 maximize(656.f, 118.f);
+		const vec2 close(682.f, 118.f);
+		const vec2 content(400.f, 300.f);
+
+		CHECK(overlay.IsOverSurface(content));
+		CHECK(!overlay.IsOverSurface(vec2(50.f, 50.f)));
+
+		click_at(minimize);
+		settle();
+		CHECK(!overlay.IsOverSurface(content));
+		CHECK(overlay.IsOverSurface(vec2(400.f, 130.f)));
+
+		click_at(minimize);
+		settle();
+		CHECK(overlay.IsOverSurface(content));
+
+		click_at(maximize);
+		settle();
+		CHECK(overlay.IsOverSurface(vec2(client_width - 20.f, client_height - 20.f)));
+
+		// Maximized, the buttons follow the window's right edge (work area = client minus 8 px).
+		const float right = client_width - 8.f;
+		click_at(vec2(right - 6.f - 12.f - 26.f, 8.f + 18.f));
+		settle();
+		CHECK(!overlay.IsOverSurface(vec2(client_width - 20.f, client_height - 20.f)));
+		CHECK(overlay.IsOverSurface(content));
+
+		CHECK(!closed);
+		click_at(close);
+		CHECK(closed);
+	}
+
+	// Cramped tab rows keep short titles whole, end long ones in an ellipsis, and never let a label
+	// run past its tab (the label used to be clipped at the tab edge with no padding).
+	void tab_labels_fit_their_tabs(const probe&)
+	{
+		WorkspaceModel model;
+		const int group = model.CreateFloatingGroup(rect(0.f, 0.f, 480.f, 300.f));
+		const wchar_t* const titles[] = { L"Overview", L"Team", L"Deploy", L"Security", L"Notifications", L"Palette" };
+
+		for (const wchar_t* title : titles)
+			model.CreatePanel(title, group, true);
+
+		// The shell's per-frame order: Layout, then StepAnimations (which rebuilds the tab strips).
+		model.Layout(rect(0.f, 0.f, 900.f, 700.f), 1.f);
+		model.StepAnimations(0.f);
+
+		const GroupItem& item = model.Groups[static_cast<size_t>(group)];
+		CHECK(item.Tabs.size() == std::size(titles));
+
+		bool team_whole = false;
+		bool some_truncated = false;
+
+		for (const TabRect& tab : item.Tabs)
+		{
+			const float width = renderer::measure_text(tab.Label.c_str(), UiTabTextSize).width();
+			const float left_gap = tab.LabelLeft - tab.Bounds.left;
+			const float right_gap = tab.Bounds.right - (tab.LabelLeft + width);
+			CHECK(left_gap >= UiTabTextInset * 0.5f - 0.5f);
+			CHECK(right_gap >= left_gap - 1.f);
+
+			team_whole = team_whole || tab.Label == L"TEAM";
+			some_truncated = some_truncated || tab.Label.find(L'\u2026') != std::wstring::npos;
+		}
+
+		CHECK(team_whole);
+		CHECK(some_truncated);
+	}
+
+	// Buttons paint their label uppercased; an auto-width button must be measured from that painted
+	// string (plus icon), or the label is clipped ("RUN CHECK!" instead of "RUN CHECKS").
+	void auto_width_buttons_fit_their_painted_label(const probe&)
+	{
+		PanelContent content;
+		const int root = content.Init(UiFlow::Vertical, 0.f, 0.f);
+		const int row = content.Container(root, UiFlow::Horizontal, 0.f, 6.f);
+		const int plain = content.Button(row, L"Roll restart", [] {});
+		const int iconic = content.Button(row, UiIcon::Refresh, L"Run checks", [] {});
+		content.Layout(rect(0.f, 0.f, 800.f, 200.f), 1.f);
+
+		const float font = content.Node(plain).Style.FontSize;
+		const float plain_label = renderer::measure_text(L"ROLL RESTART", font).width();
+		const float icon_label = renderer::measure_text(L"RUN CHECKS", font).width();
+
+		// 4 px clip inset on each side is the tightest the painter allows.
+		CHECK(content.Node(plain).Bounds.width() >= plain_label + 8.f);
+		CHECK(content.Node(iconic).Bounds.width() >= icon_label + 12.f + 8.f);
+	}
+
+	// A narrow card must contain its content: a row of long buttons shrinks to fit instead of
+	// running under the next card, and unwrapped text is clipped at the card edge.
+	void narrow_cards_contain_their_content(const probe&)
+	{
+		PanelContent content;
+		const int root = content.Init(UiFlow::Vertical, 0.f, 0.f);
+		const int card = UiCard(content, root, 10.f, 6.f);
+		content.Node(card).Style.Width = UiSize::Fixed;
+		content.Node(card).Style.WidthValue = 220.f;
+		const int row = content.Container(card, UiFlow::Horizontal, 0.f, 6.f);
+		const int first = content.Button(row, UiIcon::Refresh, L"Reset workspace", [] {});
+		const int second = content.Button(row, UiIcon::Stop, L"Stop all jobs", [] {});
+		const int third = content.Button(row, L"Refresh diagnostics", [] {});
+		const int label = content.Text(card, L"An unwrapped status line long enough to pass the card edge.", 11.f);
+		content.Layout(rect(0.f, 0.f, 800.f, 400.f), 1.f);
+
+		CHECK(content.Node(card).Style.Clip);
+		const rect bounds = content.Node(card).Bounds;
+
+		for (int node : { first, second, third })
+		{
+			const rect item = content.Node(node).Bounds;
+			CHECK(item.left >= bounds.left - 0.5f);
+			CHECK(item.right <= bounds.right + 0.5f);
+			CHECK(item.width() > 0.f);
+		}
+
+		CHECK(content.Node(first).Bounds.right <= content.Node(second).Bounds.left + 0.5f);
+		CHECK(content.Node(second).Bounds.right <= content.Node(third).Bounds.left + 0.5f);
+		CHECK(content.Node(label).Bounds.right <= bounds.right + 0.5f);
+	}
+
+	// Library search list: filters case-insensitively, reports the first match on every query, keeps
+	// the list and count nodes in sync, and exposes the selected entry.
+	void search_list_filters_and_selects(const probe&)
+	{
+		PanelContent content;
+		const int root = content.Init(UiFlow::Vertical, 0.f, 0.f);
+
+		UiSearchListState state;
+		state.Items = { L"api-gateway", L"billing-worker", L"web-frontend", L"billing-api" };
+		int picked = -99;
+		UiSearchList(content, root, state, L"search services", 120.f, [&picked](int Index) { picked = Index; });
+		content.Layout(rect(0.f, 0.f, 400.f, 300.f), 1.f);
+
+		CHECK(state.View.size() == state.Items.size());
+		CHECK(state.Selected == 0);
+		CHECK(state.Current() && *state.Current() == L"api-gateway");
+		CHECK(content.Node(state.Count).Text == L"4 of 4 shown");
+
+		state.SetQuery(content, L"BILLING");
+		CHECK(state.View.size() == 2);
+		CHECK(picked == 0);
+		CHECK(state.Current() && *state.Current() == L"billing-worker");
+		CHECK(content.Node(state.List).Options.size() == 2);
+		CHECK(content.Node(state.Count).Text == L"2 of 4 shown");
+
+		state.SetQuery(content, L"zzz");
+		CHECK(state.View.empty());
+		CHECK(state.Current() == nullptr);
+		CHECK(picked == -1);
+		CHECK(content.Node(state.Count).Text == L"0 of 4 shown");
+
+		state.SetQuery(content, L"");
+		CHECK(state.Selected == 0);
+		CHECK(state.Current() && *state.Current() == L"api-gateway");
+	}
+
 	const test_case tests[] =
 	{		{ "press_on_active_tab_does_not_change_the_frame", press_on_active_tab_does_not_change_the_frame },
 		{ "press_on_inactive_tab_keeps_the_new_content_intact", press_on_inactive_tab_keeps_the_new_content_intact },
@@ -723,6 +1094,14 @@ namespace
 		{ "icons_render_inside_their_bounds", icons_render_inside_their_bounds },
 		{ "image_fit_modes_place_the_picture", image_fit_modes_place_the_picture },
 		{ "image_files_load_and_cache", image_files_load_and_cache },
+		{ "command_palette_filters_and_accepts_keyboard", command_palette_filters_and_accepts_keyboard },
+		{ "command_palette_hint_tracks_arguments", command_palette_hint_tracks_arguments },
+		{ "overlay_window_buttons_minimize_maximize_close", overlay_window_buttons_minimize_maximize_close },
+		{ "tab_labels_fit_their_tabs", tab_labels_fit_their_tabs },
+		{ "auto_width_buttons_fit_their_painted_label", auto_width_buttons_fit_their_painted_label },
+		{ "narrow_cards_contain_their_content", narrow_cards_contain_their_content },
+		{ "search_list_filters_and_selects", search_list_filters_and_selects },
+		{ "command_palette_inline_lists_completions", command_palette_inline_lists_completions },
 	};
 
 	HWND make_window()
@@ -747,6 +1126,7 @@ int main()
 	SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
 	HWND window = make_window();
+	g_window = window;
 	if (!window || !renderer::create(window))
 	{
 		printf("renderer init failed\n");

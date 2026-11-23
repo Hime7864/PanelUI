@@ -86,10 +86,23 @@ public:
 	void OnCaptureLost();
 	LPCWSTR CursorName() const;
 	LRESULT HitTest(vec2 Point) const;
+	// Whether the shell paints or handles input at this client point. Window mode: the whole client.
+	// Overlay mode: windows, open popups, an active drag, or anywhere while a modal (settings, colour
+	// picker) is open. Transparent overlay hosts make the window click-through when this is false.
+	bool IsOverSurface(vec2 Point) const;
 	// Applies a palette from UiThemes(); used by the settings card and the standalone style playground.
 	void SetTheme(int Index);
 
 private:
+	enum class CaptionGlyph
+	{
+		Minimize,
+		Maximize,
+		Restore,
+		Close,
+		Expand
+	};
+
 	struct DragInfo
 	{
 		int Kind = 0;
@@ -126,6 +139,13 @@ private:
 	void DispatchContentMouseDown(int Group, vec2 Point);
 	void DrawContentOverlay();
 	bool HandleContentOverlay(vec2 Point);
+	// Re-reads which dropdown/autocomplete popup and input of this panel are open/focused after any
+	// content input (mouse, key, char), so popups opened from the keyboard are painted and hit-tested.
+	void TrackOpenDropdown(int Panel);
+	// Content and node of the focused Input when it has a hint tooltip to show; null otherwise.
+	PanelContent* FocusedHint(int& Node);
+	// Rects that must cut this group's content text: overlays plus every group stacked above it.
+	std::vector<rect> GroupCuts(int Group) const;
 	bool ModalOpen() const;
 	void UpdateHover(float Delta);
 	void BuildOccluders();
@@ -146,16 +166,25 @@ private:
 	void DrawGuideIcon(rect Cell, DockZone Zone, color Tint);
 	void DrawEdgePreview(float Alpha);
 	void DrawSettings();
+	void LayoutSettings();
+	void DrawSettingsHeading(rect Bounds, const wchar_t* Text, const UiTheme& Theme);
 	void DrawGear(vec2 Center, float Radius, color Tint);
 	void DrawCloseGlyph(rect Bounds, float GlyphSize, color Tint);
+	void DrawCaptionGlyph(CaptionGlyph Glyph, vec2 Center, color Tint);
 	void DrawPlusGlyph(rect Bounds, float GlyphSize, color Tint);
 	void DrawGripGlyph(rect Bounds, color Tint);
 	void DrawTabStrip(int Group);
 	void DrawTabDropMarker(int Group);
 	UiTabRules RulesForGroup(int Group) const;
-	// Settings / debug toggles drawn inside a floating group's header in windowed overlay mode.
+	// Overlay floating-window header buttons. Slots from the right: 0 close, 1 maximize, 2 minimize,
+	// 3 settings, 4 layout rects (3 and 4 only on headers at least UiHeaderToolsMinWidth wide).
+	rect OverlayButtonRect(int Group, int Slot) const;
 	rect OverlayGearRect(int Group) const;
 	rect OverlayRectsRect(int Group) const;
+	// Window-button actions for a standalone floating group (overlay mode).
+	void ToggleMaximizeGroup(int Group);
+	void ToggleCollapseGroup(int Group);
+	void CloseWindowGroup(int Group);
 	rect ContainerGearRect(int Container) const;
 	rect ContainerRectsRect(int Container) const;
 	void ApplyGlass();
@@ -314,16 +343,33 @@ private:
 	rect WindowMin;
 	rect WindowMax;
 	rect WindowClose;
-	rect SettingsCard;
-	rect SettingsClose;
-	rect GlassToggle;
-	rect GlassSlider;
-	rect SurfaceSlider;
+	// Settings card geometry, computed once per frame by LayoutSettings and read by both the painter
+	// and the input handlers, so what is drawn is exactly what is clickable.
+	struct SettingsLayout
+	{
+		rect Scrim;            // area dimmed behind the card (the anchoring window in overlay mode)
+		rect Card;
+		rect Header;
+		rect Close;
+		rect ThemeHeading;
+		rect SurfaceHeading;
+		rect ColorHeading;
+		std::vector<rect> Themes;
+		std::vector<rect> Colors;
+		rect GlassRow;
+		rect GlassToggle;
+		rect TintRow;
+		rect TintSlider;
+		rect SurfaceRow;
+		rect SurfaceSlider;
+		rect Reset;
+	};
+	SettingsLayout Settings;
+	// Theme the colour edits started from; "Reset colors" returns to it.
+	int ThemeOrigin = 0;
 	rect PickerRect;
 	rect PickerSv;
 	rect PickerHueBar;
-	std::vector<rect> ThemeRows;
-	std::vector<rect> ColorRows;
 	std::vector<int> DockedOrder;
 	std::vector<int> DrawOrder;
 	std::vector<std::vector<rect>> GroupClips;

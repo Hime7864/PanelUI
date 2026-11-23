@@ -30,6 +30,10 @@ struct TabRect
 {
 	int Panel = -1;
 	rect Bounds;
+	// Upper-cased title fitted to the tab with an ellipsis, drawn from LabelLeft; the gap to the tab's
+	// right edge is at least the gap on the left.
+	std::wstring Label;
+	float LabelLeft = 0.f;
 };
 
 struct GroupItem
@@ -48,6 +52,14 @@ struct GroupItem
 	rect Grip;
 	rect NewTab;
 	std::vector<TabRect> Tabs;
+	// Floating-window state (overlay chrome). A maximized window fills the work area and returns to
+	// RestoreBounds; a collapsed one shrinks to CollapsedHeight (its header strip) and returns to
+	// ExpandedHeight. Cleared with the group, so a recycled group id never inherits it.
+	bool Maximized = false;
+	bool Collapsed = false;
+	rect RestoreBounds;
+	float ExpandedHeight = 0.f;
+	float CollapsedHeight = 0.f;
 };
 
 // A floating window that owns a local dock tree. Its pane groups are laid out by Nodes[C.Root];
@@ -127,9 +139,11 @@ public:
 	float LayoutScale = 1.f;
 	// Cleared by the shell when it suppresses panel creation: no "+" button in group headers.
 	bool AllowNewTabs = true;
-	// Extra space reserved at the right of a standalone group header (windowed-overlay controls).
-	// Container panes carry no gear/rects buttons of their own, so they do not reserve it.
+	// Space reserved at the right of a standalone floating header for the overlay controls: the wide
+	// value (window buttons, settings, layout, search) applies from UiHeaderToolsMinWidth, the narrow
+	// one (window buttons only) below it. Container panes carry no controls of their own.
 	float HeaderRightInset = 0.f;
+	float HeaderNarrowInset = 0.f;
 
 private:
 	int AllocPanel();

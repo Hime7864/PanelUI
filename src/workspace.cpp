@@ -706,11 +706,11 @@ void WorkspaceModel::ClampFloatingGroups(rect Area)
 	const float MinWidth = 280.f * LayoutScale;
 	const float MinHeight = 180.f * LayoutScale;
 
-	const auto Clamp = [&](rect& Bounds)
+	const auto Clamp = [&](rect& Bounds, float Floor)
 	{
 		vec2 Size = Bounds.size();
 		Size.x = std::max(Size.x, MinWidth);
-		Size.y = std::max(Size.y, MinHeight);
+		Size.y = std::max(Size.y, Floor);
 		Size.x = std::min(Size.x, Area.width());
 		Size.y = std::min(Size.y, Area.height());
 
@@ -731,7 +731,7 @@ void WorkspaceModel::ClampFloatingGroups(rect Area)
 				continue;
 
 			rect Bounds = Containers[Container].Bounds;
-			Clamp(Bounds);
+			Clamp(Bounds, MinHeight);
 			Containers[Container].Bounds = Bounds;
 			Containers[Container].TargetBounds = Bounds;
 			continue;
@@ -743,8 +743,9 @@ void WorkspaceModel::ClampFloatingGroups(rect Area)
 		if (Groups[Ref].AnimRemaining > 0.f)
 			continue;
 
+		// A collapsed window keeps its header-strip height; the minimum applies to open windows only.
 		rect Bounds = Groups[Ref].Bounds;
-		Clamp(Bounds);
+		Clamp(Bounds, Groups[Ref].Collapsed ? Groups[Ref].CollapsedHeight : MinHeight);
 		Groups[Ref].Bounds = Bounds;
 	}
 }
@@ -1086,9 +1087,10 @@ void WorkspaceModel::BuildTabs(int GroupIndex)
 		Group.NewTab = rect();
 
 	const float ContentLeft = Bounds.left + Pad + GripWidth;
-	const float ControlsInset = Group.Container < 0 ? HeaderRightInset : 0.f;
-	const float WideEnoughForControls = Bounds.width() >= 360.f * LayoutScale ? ControlsInset : 0.f;
-	const float ContentRight = Bounds.right - Pad - (AllowNewTabs ? PlusSize + 4.f * LayoutScale : 0.f) - WideEnoughForControls;
+	const bool Standalone = Group.Floating && Group.Container < 0;
+	const float ControlsInset = !Standalone ? 0.f
+		: Bounds.width() >= UiHeaderToolsMinWidth * LayoutScale ? HeaderRightInset : HeaderNarrowInset;
+	const float ContentRight = Bounds.right - Pad - (AllowNewTabs ? PlusSize + 4.f * LayoutScale : 0.f) - ControlsInset;
 	const float Available = std::max(0.f, ContentRight - ContentLeft);
 
 	const size_t Count = Group.Panels.size();
@@ -1107,19 +1109,28 @@ void WorkspaceModel::BuildTabs(int GroupIndex)
 
 	if (Total > Available && Total > 0.f)
 	{
-		const float Shrink = Available / Total;
-		float Shrunk = 0.f;
+		// Cap the widest tabs first: find the largest width C with sum(min(Width, C)) == Available, so
+		// short titles keep their full width and only long ones give way (proportional shrinking cut
+		// "TEAM" as hard as "SECURITY").
+		std::vector<float> Sorted = Widths;
+		std::sort(Sorted.begin(), Sorted.end());
+		float Remaining = Available;
+		float Cap = Available / static_cast<float>(Count);
 
 		for (size_t Index = 0; Index < Count; Index++)
 		{
-			Widths[Index] = std::max(Widths[Index] * Shrink, 46.f * LayoutScale);
-			Shrunk += Widths[Index];
+			const float Share = Remaining / static_cast<float>(Count - Index);
+			if (Sorted[Index] > Share)
+			{
+				Cap = Share;
+				break;
+			}
+
+			Remaining -= Sorted[Index];
 		}
 
-		// The 46px floor can still overflow with many tabs; fall back to equal widths so every
-		// panel keeps a reachable tab instead of silently dropping the trailing ones.
-		if (Shrunk > Available)
-			std::fill(Widths.begin(), Widths.end(), Available / static_cast<float>(Count));
+		for (float& Width : Widths)
+			Width = std::min(Width, Cap);
 	}
 
 	float X = ContentLeft;
@@ -1139,6 +1150,16 @@ void WorkspaceModel::BuildTabs(int GroupIndex)
 		TabRect Tab;
 		Tab.Panel = Group.Panels[Index];
 		Tab.Bounds = UiSnap(rect(X, Group.Header.top + TabTop, X + Width, Group.Header.bottom));
+
+		// Equal insets on both sides. Padding gives way before characters do: the inset shrinks from
+		// TextInset to half of it, and only a label that still does not fit ends in an ellipsis
+		// (instead of glyphs clipped at the tab edge).
+		const std::wstring Title = UiUpper(Panels[Tab.Panel].Title);
+		const float TextSize = UiTabTextSize * LayoutScale;
+		const float TextWidth = renderer::measure_text(Title.c_str(), TextSize).width();
+		const float Inset = std::clamp((Tab.Bounds.width() - TextWidth) * 0.5f, TextInset * 0.5f, TextInset);
+		Tab.LabelLeft = std::round(Tab.Bounds.left + Inset);
+		Tab.Label = UiFitText(Title, TextSize, Tab.Bounds.width() - Inset * 2.f);
 
 		Group.Tabs.push_back(Tab);
 		X += Width;
