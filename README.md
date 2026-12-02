@@ -32,8 +32,9 @@ msbuild PanelUI.sln -p:Configuration=Debug   -p:Platform=x64
 ```
 
 Outputs: `x64/<Configuration>/PanelUI.lib` (merged), `x64/<Configuration>/PanelUI.core.lib`
-(own objects only, intermediate), `x64/<Configuration>/PanelUIDemo.exe` and
-`x64/<Configuration>/PanelUI.Tests.exe`. Only `x64` exists because no x86 graphics archive is vendored.
+(own objects only, intermediate), `x64/<Configuration>/PanelUIDemo.exe`,
+`x64/<Configuration>/PanelUIHello.exe` and `x64/<Configuration>/PanelUI.Tests.exe`. Only `x64` exists
+because no x86 graphics archive is vendored.
 
 `PanelUI.Tests.exe` drives `UiShell` in-process (no window messages, no DWM capture) and compares the
 renderer's back buffer pixel-for-pixel. Run it after any change to input handling or the text pass; it
@@ -50,6 +51,10 @@ incremental builds relink; only consumers outside this repository link the merge
 the full host-window contract below (including maximized insets and rendering during live resize).
 It also shows docked, tabbed and floating panels, most widget kinds, a runtime texture, and a renderer
 log handler.
+
+`examples/Hello/main.cpp` is the minimal starter: one normal window, three startup panels, a handful of
+widgets and the same host-window contract, all in one file. Copy it as the base for a new app; use the
+Demo when you need overlay mode, the command palette or the full widget tour.
 
 ## Consume
 
