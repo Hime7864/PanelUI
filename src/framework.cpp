@@ -15,6 +15,8 @@ namespace
 	constexpr float CollapsibleIndent = 10.f;
 	constexpr float ListRow = 26.f;
 	constexpr float ListPad = 4.f;
+	// Sticky header for a column ListBox (Columns filled); rows start below it.
+	constexpr float ListHeader = 24.f;
 	constexpr float TableHeader = 26.f;
 	constexpr float DropdownRow = 28.f;
 	constexpr float DropdownPad = 4.f;
@@ -35,7 +37,6 @@ namespace
 	// outlines (checkbox box, toggle track) stay at 1 px: their edges sit on pixel boundaries and are
 	// already crisp, and a thicker stroke would just look heavy.
 	constexpr float RingStroke = 1.5f;
-	constexpr int InputMaxLength = 256;
 
 	// A circular stroke reads as one line only when its band falls between pixel boundaries, which needs
 	// the centre on a pixel centre. With the centre on a pixel edge multisampling splits the ring into two
@@ -168,9 +169,9 @@ namespace
 		return UiMix(Theme.Border, Theme.Muted, 0.35f);
 	}
 
-	bool IsInteractive(UiNodeKind Kind)
+	bool IsInteractive(const UiNode& Item)
 	{
-		switch (Kind)
+		switch (Item.Kind)
 		{
 		case UiNodeKind::Button:
 		case UiNodeKind::Slider:
@@ -183,6 +184,8 @@ namespace
 		case UiNodeKind::Collapsible:
 		case UiNodeKind::DragHandle:
 			return true;
+		case UiNodeKind::Text:
+			return Item.TextSelectable;
 		default:
 			return false;
 		}
@@ -755,17 +758,20 @@ int PanelContent::Slider(int Parent, const std::wstring& Label, double Min, doub
 	return Id;
 }
 
-int PanelContent::Input(int Parent, const std::wstring& Value, std::function<void(const std::wstring&)> Submit, const std::wstring& Placeholder)
+int PanelContent::Input(int Parent, const std::wstring& Value, std::function<void(const std::wstring&)> Submit, const std::wstring& Placeholder, int MaxLength)
 {
+	const int Cap = std::max(1, MaxLength);
+	const std::wstring Initial = Value.size() > static_cast<size_t>(Cap) ? Value.substr(0, static_cast<size_t>(Cap)) : Value;
 	UiStyle Style;
 	Style.Height = UiSize::Fixed;
 	Style.HeightValue = 32.f;
 	Style.Width = UiSize::Fill;
 	Style.Padding = 8.f;
 	Style.Radius = 4.f;
-	const int Id = Add(UiNodeKind::Input, Parent, Style, Value.substr(0, InputMaxLength));
+	const int Id = Add(UiNodeKind::Input, Parent, Style, Initial);
 	UiNode& Item = Nodes[Id];
 	Item.Caret = static_cast<int>(Item.Text.size());
+	Item.InputMax = Cap;
 	Item.Placeholder = Placeholder;
 	Item.OnSubmit = std::move(Submit);
 	return Id;
@@ -1801,6 +1807,7 @@ void PanelContent::UpdateWrap(UiNode& Item, float Width)
 	Cache.Width = Width;
 	Cache.Font = Font;
 	Cache.Lines.clear();
+	Cache.Spans.clear();
 
 	const std::wstring& Value = Item.Text;
 	const int Length = static_cast<int>(Value.size());
@@ -1814,7 +1821,10 @@ void PanelContent::UpdateWrap(UiNode& Item, float Width)
 		int LineStart = Start;
 
 		if (LineStart >= HardEnd)
+		{
 			Cache.Lines.emplace_back();
+			Cache.Spans.emplace_back(LineStart, LineStart);
+		}
 
 		while (LineStart < HardEnd)
 		{
@@ -1857,6 +1867,7 @@ void PanelContent::UpdateWrap(UiNode& Item, float Width)
 			}
 
 			Cache.Lines.emplace_back(Value, static_cast<size_t>(LineStart), static_cast<size_t>(Fit - LineStart));
+			Cache.Spans.emplace_back(LineStart, Fit);
 			LineStart = Fit;
 
 			while (LineStart < HardEnd && Value[LineStart] == L' ')
@@ -2603,6 +2614,48 @@ int PanelContent::InputCaretAt(const UiNode& Item, vec2 Point) const
 	return Best;
 }
 
+int PanelContent::TextCaretAt(const UiNode& Item, vec2 Point) const
+{
+	if (Item.Wrap.Lines.empty() || Item.Wrap.Spans.size() != Item.Wrap.Lines.size())
+		return 0;
+
+	const float Font = Item.Style.FontSize * Scale;
+	const float Pad = Item.Style.Padding * Scale;
+	const float LineHeight = renderer::line_height(Font);
+	int Line = static_cast<int>(std::floor((Point.y - (Item.Bounds.top + Pad)) / std::max(1.f, LineHeight)));
+	Line = std::clamp(Line, 0, static_cast<int>(Item.Wrap.Lines.size()) - 1);
+
+	const std::wstring& Value = Item.Text;
+	const std::pair<int, int> Span = Item.Wrap.Spans[static_cast<size_t>(Line)];
+	const std::wstring& Text = Item.Wrap.Lines[static_cast<size_t>(Line)];
+	const float TextWidth = renderer::measure_text(Text.c_str(), Font).width();
+	float Left = Item.Bounds.left + Pad;
+
+	if (Item.Style.TextAlign == UiAlign::Center)
+		Left = Item.Bounds.center().x - TextWidth * 0.5f;
+	else if (Item.Style.TextAlign == UiAlign::End)
+		Left = Item.Bounds.right - Pad - TextWidth;
+
+	const float LocalX = Point.x - Left;
+	int Best = Span.first;
+	float BestDistance = 1e9f;
+	std::wstring Prefix;
+
+	for (int Index = Span.first; Index <= Span.second; Index++)
+	{
+		Prefix.assign(Value, static_cast<size_t>(Span.first), static_cast<size_t>(Index - Span.first));
+		const float Distance = std::fabs(renderer::measure_text(Prefix.c_str(), Font).width() - LocalX);
+
+		if (Distance < BestDistance)
+		{
+			BestDistance = Distance;
+			Best = Index;
+		}
+	}
+
+	return Best;
+}
+
 void PanelContent::ClearInputSelection(UiNode& Item)
 {
 	Item.SelAnchor = -1;
@@ -2666,7 +2719,7 @@ int PanelContent::HitTestNode(int Node, vec2 Point) const
 			return Hit;
 	}
 
-	if (IsInteractive(Item.Kind) && PointInRect(InteractiveRect(Item), Point))
+	if (IsInteractive(Item) && PointInRect(InteractiveRect(Item), Point))
 		return Node;
 
 	return -1;
@@ -2804,7 +2857,7 @@ void PanelContent::InsertText(UiNode& Item, const std::wstring& Value)
 		Item.SelAnchor = -1;
 	}
 
-	const int Room = InputMaxLength - static_cast<int>(Item.Text.size());
+	const int Room = std::max(0, Item.InputMax - static_cast<int>(Item.Text.size()));
 
 	if (Room <= 0 || Value.empty())
 		return;
@@ -3100,6 +3153,38 @@ bool PanelContent::OnMouseDown(vec2 Point, int& DragNode, int& DragKind)
 		DragKind = 1;
 		SetSliderFromPoint(Item, Point.x);
 		return true;
+	case UiNodeKind::Text:
+	{
+		if (!Item.TextSelectable)
+			return false;
+
+		const bool Shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+		const bool Extend = Shift && Item.Focus;
+		const int Anchor = Item.SelAnchor >= 0 ? Item.SelAnchor : Item.Caret;
+		const int Best = TextCaretAt(Item, Point);
+
+		if (Valid(Focused) && Focused != Hit && Nodes[Focused].Kind == UiNodeKind::Text)
+			Nodes[Focused].SelAnchor = -1;
+
+		ClearFocus();
+		Focused = Hit;
+		Item.Focus = true;
+
+		if (Extend)
+		{
+			Item.SelAnchor = Anchor;
+			Item.Caret = Best;
+		}
+		else
+		{
+			Item.SelAnchor = Best;
+			Item.Caret = Best;
+		}
+
+		DragNode = Hit;
+		DragKind = 7;
+		return true;
+	}
 	case UiNodeKind::Input:
 	{
 		const bool Shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -3232,6 +3317,10 @@ void PanelContent::OnMouseMove(vec2 Point, int DragNode, int DragKind)
 	{
 		Item.Caret = InputCaretAt(Item, Point);
 	}
+	else if (DragKind == 7 && Item.Kind == UiNodeKind::Text && Item.TextSelectable)
+	{
+		Item.Caret = TextCaretAt(Item, Point);
+	}
 }
 
 void PanelContent::OnMouseUp(vec2 Point)
@@ -3303,6 +3392,9 @@ bool PanelContent::OnWheel(vec2 Point, float Delta, bool Horizontal)
 
 bool PanelContent::OnChar(wchar_t Char)
 {
+	if (Valid(Focused) && Nodes[Focused].Kind == UiNodeKind::Text && Nodes[Focused].TextSelectable)
+		return true;
+
 	if (Valid(Focused) && Nodes[Focused].Kind == UiNodeKind::HexView)
 	{
 		// Enter, Escape and Backspace arrive through OnKey; here only typed characters are consumed.
@@ -3544,6 +3636,57 @@ bool PanelContent::OnKey(int Key)
 	if (!Valid(Focused))
 		return false;
 
+	if (Nodes[Focused].Kind == UiNodeKind::Text && Nodes[Focused].TextSelectable)
+	{
+		UiNode& Item = Nodes[Focused];
+		const int Length = static_cast<int>(Item.Text.size());
+		const bool Control = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+		const bool Shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+		Item.Caret = std::clamp(Item.Caret, 0, Length);
+
+		if (Control && Key == 'A')
+		{
+			SelectAllInput(Item);
+			return true;
+		}
+		if (Control && Key == 'C')
+		{
+			WriteClipboardText(HasSelection(Item) ? CopyInputSelection(Item) : Item.Text);
+			return true;
+		}
+		if (Key == VK_ESCAPE)
+		{
+			ClearFocus();
+			return true;
+		}
+		if (Key != VK_LEFT && Key != VK_RIGHT && Key != VK_HOME && Key != VK_END)
+			return false;
+
+		if (Shift && Item.SelAnchor < 0)
+			Item.SelAnchor = Item.Caret;
+
+		switch (Key)
+		{
+		case VK_LEFT:
+			Item.Caret = std::max(0, Item.Caret - 1);
+			break;
+		case VK_RIGHT:
+			Item.Caret = std::min(Length, Item.Caret + 1);
+			break;
+		case VK_HOME:
+			Item.Caret = 0;
+			break;
+		default:
+			Item.Caret = Length;
+			break;
+		}
+
+		if (!Shift)
+			Item.SelAnchor = -1;
+
+		return true;
+	}
+
 	if (Nodes[Focused].Kind == UiNodeKind::Input && Nodes[Focused].Open && !Nodes[Focused].Options.empty())
 	{
 		UiNode& Field = Nodes[Focused];
@@ -3724,7 +3867,11 @@ void PanelContent::ClearFocus()
 	if (Valid(Focused))
 	{
 		Nodes[Focused].Focus = false;
-		Nodes[Focused].SelAnchor = -1;
+		// Inputs and selectable Text keep Caret/SelAnchor when they lose focus: toolbar buttons
+		// act on the last highlight instead of collapsing to the caret position.
+		if (Nodes[Focused].Kind != UiNodeKind::Input &&
+			!(Nodes[Focused].Kind == UiNodeKind::Text && Nodes[Focused].TextSelectable))
+			Nodes[Focused].SelAnchor = -1;
 
 		// Suggestions belong to the field being edited; they close when it loses focus.
 		if (Nodes[Focused].Kind == UiNodeKind::Input)
@@ -3953,7 +4100,7 @@ void PanelContent::DrawShapesNode(int Node, const UiTheme& Theme, float ScaleVal
 
 	const bool Off = Disabled || !Item.Enabled;
 	const auto Tint = [Off](color Value) { return Off ? WithAlpha(Value, 0.45f) : Value; };
-	const bool Hovered = HoverAllowed && !Off && IsInteractive(Item.Kind) && PointInRect(InteractiveRect(Item), Mouse);
+	const bool Hovered = HoverAllowed && !Off && IsInteractive(Item) && PointInRect(InteractiveRect(Item), Mouse);
 	const float Radius = Item.Style.Radius * ScaleValue;
 	const float Line = Item.Style.BorderThickness * ScaleValue;
 	const float Pad = Item.Style.Padding * ScaleValue;
@@ -4682,10 +4829,43 @@ void PanelContent::DrawTextNode(int Node, const UiTheme& Theme, float ScaleValue
 		if (Item.Style.Wrap)
 		{
 			float Top = Item.Bounds.top + Pad;
+			int SelStart = 0;
+			int SelEnd = 0;
 
-			for (const std::wstring& Line : Item.Wrap.Lines)
+			if (Item.TextSelectable)
+				SelectionRange(Item, SelStart, SelEnd);
+
+			for (size_t LineIndex = 0; LineIndex < Item.Wrap.Lines.size(); LineIndex++)
 			{
+				const std::wstring& Line = Item.Wrap.Lines[LineIndex];
 				const rect LineRect(Item.Bounds.left + Pad, Top, Item.Bounds.right - Pad, Top + LineHeight);
+
+				if (Item.TextSelectable && SelEnd > SelStart && LineIndex < Item.Wrap.Spans.size())
+				{
+					const std::pair<int, int> Span = Item.Wrap.Spans[LineIndex];
+					const int Start = std::max(SelStart, Span.first);
+					const int End = std::min(SelEnd, Span.second);
+
+					if (End > Start)
+					{
+						const float LineWidth = renderer::measure_text(Line.c_str(), Font).width();
+						float Left = X;
+
+						if (Item.Style.TextAlign == UiAlign::Center)
+							Left -= LineWidth * 0.5f;
+						else if (Item.Style.TextAlign == UiAlign::End)
+							Left -= LineWidth;
+
+						const std::wstring Before = Item.Text.substr(static_cast<size_t>(Span.first),
+							static_cast<size_t>(Start - Span.first));
+						const std::wstring Selected = Item.Text.substr(static_cast<size_t>(Start),
+							static_cast<size_t>(End - Start));
+						const float X0 = Left + renderer::measure_text(Before.c_str(), Font).width();
+						const float X1 = X0 + renderer::measure_text(Selected.c_str(), Font).width();
+						renderer::draw_filled_rect(rect(X0, Top, X1, Top + LineHeight),
+							WithAlpha(Theme.Accent, 0.28f));
+					}
+				}
 
 				if (!Line.empty() && TextVisible(LineRect, ChildVisible))
 					DrawTextLine(vec2(X, Top), Font, Item.Style.TextAlign, Line.c_str(), TextTint);

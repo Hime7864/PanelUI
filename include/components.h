@@ -42,6 +42,8 @@ struct UiSearchListState
 {
 	std::vector<std::wstring> Items;
 	std::vector<std::wstring> View;
+	// Index into Items for each View row, so callers with parallel data can resolve a selection.
+	std::vector<int> ViewIndex;
 	std::wstring Query;
 	int Input = -1;
 	int List = -1;

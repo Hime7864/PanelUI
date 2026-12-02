@@ -222,19 +222,25 @@ void UiSearchListState::Refresh(PanelContent& Content)
 {
 	// Case-insensitive substring filter; empty query keeps every item in order.
 	View.clear();
+	ViewIndex.clear();
 
 	if (Query.empty())
 	{
 		View = Items;
+		for (int Index = 0; Index < static_cast<int>(Items.size()); Index++)
+			ViewIndex.push_back(Index);
 	}
 	else
 	{
 		const std::wstring Needle = Lower(Query);
 
-		for (const std::wstring& Item : Items)
+		for (int Index = 0; Index < static_cast<int>(Items.size()); Index++)
 		{
-			if (Lower(Item).find(Needle) != std::wstring::npos)
-				View.push_back(Item);
+			if (Lower(Items[static_cast<size_t>(Index)]).find(Needle) != std::wstring::npos)
+			{
+				View.push_back(Items[static_cast<size_t>(Index)]);
+				ViewIndex.push_back(Index);
+			}
 		}
 	}
 

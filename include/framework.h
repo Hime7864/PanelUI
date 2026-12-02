@@ -134,6 +134,8 @@ struct UiWrapCache
 	float Width = -1.f;
 	float Font = 0.f;
 	std::vector<std::wstring> Lines;
+	// Source range [first, second) for each rendered line, used by text selection hit testing.
+	std::vector<std::pair<int, int>> Spans;
 };
 
 // One run of an input's hint tooltip (a command signature, for example). Muted runs are context,
@@ -176,8 +178,13 @@ struct UiNode
 	bool Checked = false;
 	bool Open = false;
 	int Caret = 0;
+	// Maximum characters this Input accepts. Per-node so a rich-text field can be much larger
+	// than a numeric field; the default matches the old global limit.
+	int InputMax = 256;
 	// Input selection: Caret is the active end, SelAnchor the fixed end (-1 = no selection).
 	int SelAnchor = -1;
+	// Wrapped Text can carry the same Caret/SelAnchor selection for mouse highlighting and copy.
+	bool TextSelectable = false;
 	double Value = 0.0;
 	double Min = 0.0;
 	double Max = 1.0;
@@ -299,7 +306,7 @@ public:
 	int Button(int Parent, const std::wstring& Value, std::function<void()> Click);
 	int Button(int Parent, UiIcon Glyph, const std::wstring& Value, std::function<void()> Click);
 	int Slider(int Parent, const std::wstring& Label, double Min, double Max, double Value, std::function<void(double)> Change, double Step = 0.0);
-	int Input(int Parent, const std::wstring& Value, std::function<void(const std::wstring&)> Submit, const std::wstring& Placeholder = L"");
+	int Input(int Parent, const std::wstring& Value, std::function<void(const std::wstring&)> Submit, const std::wstring& Placeholder = L"", int MaxLength = 256);
 	int Dropdown(int Parent, const std::vector<std::wstring>& Options, int Selected, std::function<void(int)> Select);
 	int Checkbox(int Parent, const std::wstring& Label, bool Checked, std::function<void(bool)> Changed);
 	int Toggle(int Parent, const std::wstring& Label, bool On, std::function<void(bool)> Changed);
@@ -430,6 +437,7 @@ private:
 	float ListRowHeight() const;
 	float InputScroll(const UiNode& Item) const;
 	int InputCaretAt(const UiNode& Item, vec2 Point) const;
+	int TextCaretAt(const UiNode& Item, vec2 Point) const;
 	void ClearInputSelection(UiNode& Item);
 	void SelectAllInput(UiNode& Item);
 	std::wstring CopyInputSelection(const UiNode& Item) const;

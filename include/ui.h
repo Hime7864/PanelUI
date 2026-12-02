@@ -49,6 +49,17 @@ public:
 	int FindPanelByTitle(const std::wstring& Title) const;
 	// Surface the shell is laying out against, in pixels (external size in overlay mode).
 	vec2 ClientArea() const;
+	// Bounds of the active floating group (or the first window), in pixels. Hosts use it to size
+	// panel-bound effects such as the fluid simulation.
+	rect PrimaryGroupBounds() const;
+	color AccentColor() const;
+	// True when this panel's content is actually drawn: the panel is open, its group is not
+	// collapsed, and it is the active tab (a lone pane in a container is always active).
+	// Used by overlay hosts to skip per-frame model sync for hidden tabs.
+	bool IsContentVisible(const PanelContent* Content) const;
+	// True while the shell owns this content object. Refreshes replace the object; hosts that
+	// cached a raw PanelContent* (role gates) use this to evict stale pointers.
+	bool IsLiveContent(const PanelContent* Content) const;
 	void Frame();
 	void SetStartupLayout(std::vector<UiPanelInit> Panels);
 	void SetTitle(std::wstring Value);
@@ -92,6 +103,17 @@ public:
 	bool IsOverSurface(vec2 Point) const;
 	// Applies a palette from UiThemes(); used by the settings card and the standalone style playground.
 	void SetTheme(int Index);
+	// Opens the floating color wheel for an arbitrary value. OnChange fires live while the user drags.
+	void OpenColorPicker(color Initial, std::function<void(color)> OnChange);
+	// Host toggles appended to the settings card (the overlay uses them for the fluid backdrop and
+	// capture exclusion).
+	void AddSettingsToggle(std::wstring Label, std::function<bool()> Get, std::function<void(bool)> Set);
+	// Painted over the panel fill and under the tab strip, content shapes and text. Hosts use it for
+	// an animated backdrop that belongs to the panel surface (the fluid simulation).
+	void SetGroupBackdrop(std::function<void(const rect&, const UiTheme&, float)> Painter);
+	// Painted over the content shapes and under the content text, clipped to the content area. Hosts
+	// use it for a faint second fluid pass that keeps the marbling visible across cards.
+	void SetGroupForeground(std::function<void(const rect&, const UiTheme&, float)> Painter);
 
 private:
 	enum class CaptionGlyph
@@ -185,8 +207,13 @@ private:
 	void ToggleMaximizeGroup(int Group);
 	void ToggleCollapseGroup(int Group);
 	void CloseWindowGroup(int Group);
+	rect ContainerButtonRect(int Container, int Slot) const;
 	rect ContainerGearRect(int Container) const;
 	rect ContainerRectsRect(int Container) const;
+	// Window-button actions for a floating container (overlay mode).
+	void CloseContainerWindow(int Container);
+	void ToggleMaximizeContainer(int Container);
+	void ToggleCollapseContainer(int Container);
 	void ApplyGlass();
 	void ApplyBackdrop();
 	void OpenPicker(int Role);
@@ -275,6 +302,8 @@ private:
 	UiIcon AppBarIcon = UiIcon::None;
 	std::wstring AppBarLabel;
 	std::function<void()> AppBarClick;
+	std::function<void(const rect&, const UiTheme&, float)> GroupBackdrop;
+	std::function<void(const rect&, const UiTheme&, float)> GroupForeground;
 	bool GlassMode = true;
 	bool DraggingGlass = false;
 	bool DraggingSurface = false;
@@ -282,6 +311,10 @@ private:
 	bool DraggingPickerSv = false;
 	bool DraggingPickerHue = false;
 	int PickerRole = -1;
+	bool CustomPicker = false;
+	color CustomPickerValue;
+	color CustomPickerOriginal;
+	std::function<void(color)> CustomPickerChange;
 	int ThemeIndex = 0;
 	int ActiveGroup = -1;
 	int PanelCounter = 0;
@@ -304,6 +337,7 @@ private:
 	float PickerVal = 1.f;
 	float PickerAlpha = 1.f;
 	float PickerTextureHue = -1.f;
+	float PickerTextureVal = -1.f;
 	texture_id PickerSvTexture = 0;
 	texture_id PickerHueTexture = 0;
 	int ContentDragPanel = -1;
@@ -358,6 +392,8 @@ private:
 		std::vector<rect> Colors;
 		rect GlassRow;
 		rect GlassToggle;
+		std::vector<rect> ExtraRows;
+		std::vector<rect> ExtraToggles;
 		rect TintRow;
 		rect TintSlider;
 		rect SurfaceRow;
@@ -365,11 +401,20 @@ private:
 		rect Reset;
 	};
 	SettingsLayout Settings;
+	struct HostToggle
+	{
+		std::wstring Label;
+		std::function<bool()> Get;
+		std::function<void(bool)> Set;
+	};
+	std::vector<HostToggle> SettingsToggles;
 	// Theme the colour edits started from; "Reset colors" returns to it.
 	int ThemeOrigin = 0;
 	rect PickerRect;
 	rect PickerSv;
 	rect PickerHueBar;
+	rect PickerApply;
+	rect PickerReset;
 	std::vector<int> DockedOrder;
 	std::vector<int> DrawOrder;
 	std::vector<std::vector<rect>> GroupClips;

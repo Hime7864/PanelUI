@@ -72,15 +72,7 @@
     <OutDir>$(ProjectDir)$(Platform)\$(Configuration)\</OutDir>
   </PropertyGroup>
   <PropertyGroup>
-    <!-- The project links its own objects into a core archive, then merges PowerlayGraphics into the
-         shipped PanelUI.lib so consumers link exactly one library. -->
-    <TargetName>PanelUI.core</TargetName>
-    <PanelUILib>$(OutDir)PanelUI.lib</PanelUILib>
-    <GraphicsLib>$(ProjectDir)third_party\PowerlayGraphics\lib\$(Configuration)\PowerlayGraphics.lib</GraphicsLib>
-    <LibTool>$(VCToolsInstallDir)bin\Hostx64\x64\lib.exe</LibTool>
-  </PropertyGroup>
-  <PropertyGroup Condition="'$(Platform)'=='Win32'">
-    <LibTool>$(VCToolsInstallDir)bin\Hostx64\x86\lib.exe</LibTool>
+    <TargetName>PanelUI</TargetName>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
@@ -106,12 +98,6 @@
       <PreprocessorDefinitions>_DEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
   </ItemDefinitionGroup>
-  <ItemDefinitionGroup>
-    <PostBuildEvent>
-      <Command>"$(LibTool)" /NOLOGO /OUT:"$(PanelUILib)" "$(TargetPath)" "$(GraphicsLib)"</Command>
-      <Message>merging PowerlayGraphics into PanelUI.lib</Message>
-    </PostBuildEvent>
-  </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="src\framework.cpp" />
     <ClCompile Include="src\workspace.cpp" />
@@ -130,6 +116,11 @@
     <ClInclude Include="include\icons.h" />
     <ClInclude Include="include\command_palette.h" />
     <ClInclude Include="include\components.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\PowerlayGraphics\PowerlayGraphics.vcxproj">
+      <Project>{5e2c9b14-7d3a-4c6b-8f21-0a4d6e9b3c72}</Project>
+    </ProjectReference>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

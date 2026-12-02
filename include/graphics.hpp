@@ -264,6 +264,13 @@ struct renderer
 	static void begin_scene();
 	static void end_scene(bool vsync = false);
 
+	// Device/context access for host-owned GPU work (the fluid solver). Valid after create().
+	static ID3D11Device* device();
+	static ID3D11DeviceContext* context();
+	// Registers a caller-owned 2D shader resource view in the renderer's texture table so draw_image
+	// can use it. The renderer takes its own reference; release with destroy_texture.
+	static texture_id register_texture_srv(ID3D11ShaderResourceView* view);
+
 	static texture_id create_texture(const wchar_t* filename);
 	static texture_id create_texture(uint32_t width, uint32_t height, const void* pixels, uint32_t stride);
 	static texture_id create_texture_dynamic(uint32_t width, uint32_t height);

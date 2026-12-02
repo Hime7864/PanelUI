@@ -72,6 +72,13 @@ struct ContainerItem
 	rect Bounds;
 	rect TargetBounds;
 	float AnimRemaining = 0.f;
+	// Overlay window state, mirroring GroupItem: the container header carries close, maximize and
+	// collapse controls, so a split window is never left without chrome.
+	bool Maximized = false;
+	bool Collapsed = false;
+	rect RestoreBounds;
+	float ExpandedHeight = 0.f;
+	float CollapsedHeight = 0.f;
 };
 
 struct LayoutNode

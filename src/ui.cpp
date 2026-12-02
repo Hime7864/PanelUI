@@ -335,6 +335,21 @@ void UiShell::SetTheme(int Index)
 	ApplyGlass();
 }
 
+void UiShell::SetGroupBackdrop(std::function<void(const rect&, const UiTheme&, float)> Painter)
+{
+	GroupBackdrop = std::move(Painter);
+}
+
+void UiShell::SetGroupForeground(std::function<void(const rect&, const UiTheme&, float)> Painter)
+{
+	GroupForeground = std::move(Painter);
+}
+
+void UiShell::AddSettingsToggle(std::wstring Label, std::function<bool()> Get, std::function<void(bool)> Set)
+{
+	SettingsToggles.push_back({ std::move(Label), std::move(Get), std::move(Set) });
+}
+
 void UiShell::InitializeExternal(HWND InWindow, float InScale, bool InWindowed)
 {
 	Window = InWindow;
@@ -382,6 +397,10 @@ void UiShell::InitializeExternal(HWND InWindow, float InScale, bool InWindowed)
 void UiShell::SetExternalSize(float Width, float Height)
 {
 	ExternalSize = vec2(std::max(Width, 1.f), std::max(Height, 1.f));
+	// Hosts query ClientArea() right after a resize (and before the next Frame); the overlay's
+	// client surface is exactly the external size, so publish it now instead of one frame late.
+	if (Overlay)
+		ClientSize = ExternalSize;
 }
 
 void UiShell::SetOverlayCloseHandler(std::function<void()> Handler)
@@ -430,6 +449,26 @@ UiTabRules UiShell::RulesForGroup(int Group) const
 vec2 UiShell::ClientArea() const
 {
 	return ClientSize;
+}
+
+rect UiShell::PrimaryGroupBounds() const
+{
+	if (ActiveGroup >= 0 && ActiveGroup < static_cast<int>(Workspace.Groups.size()) &&
+		Workspace.Groups[ActiveGroup].InUse)
+		return Workspace.Groups[ActiveGroup].Bounds;
+
+	for (int Ref : Workspace.WindowOrder)
+	{
+		if (Ref >= 0 && Ref < static_cast<int>(Workspace.Groups.size()) && Workspace.Groups[Ref].InUse)
+			return Workspace.Groups[Ref].Bounds;
+	}
+
+	return WorkspaceRect;
+}
+
+color UiShell::AccentColor() const
+{
+	return Theme.Accent;
 }
 
 void UiShell::SetStartupLayout(std::vector<UiPanelInit> Panels)
@@ -671,6 +710,46 @@ PanelContent* UiShell::ContentForPanel(int Panel)
 		return nullptr;
 
 	return PanelContents[Panel].get();
+}
+
+bool UiShell::IsLiveContent(const PanelContent* Content) const
+{
+	if (Content == nullptr)
+		return false;
+
+	for (const std::unique_ptr<PanelContent>& Item : PanelContents)
+		if (Item.get() == Content)
+			return true;
+	return false;
+}
+
+bool UiShell::IsContentVisible(const PanelContent* Content) const
+{
+	if (Content == nullptr)
+		return false;
+
+	for (int Panel = 0; Panel < static_cast<int>(PanelContents.size()); Panel++)
+	{
+		if (PanelContents[static_cast<size_t>(Panel)].get() != Content)
+			continue;
+
+		if (Panel >= static_cast<int>(Workspace.Panels.size()))
+			return false;
+
+		const PanelItem& Item = Workspace.Panels[static_cast<size_t>(Panel)];
+		if (!Item.Open || Item.Group < 0 || Item.Group >= static_cast<int>(Workspace.Groups.size()))
+			return false;
+
+		const GroupItem& Group = Workspace.Groups[static_cast<size_t>(Item.Group)];
+		if (!Group.InUse || Group.Collapsed)
+			return false;
+
+		// A tab stack draws only its active panel; a single pane (standalone or container child)
+		// draws its content whenever the group is open.
+		return Group.Panels.size() <= 1 || Group.Active == Panel;
+	}
+
+	return false;
 }
 
 int UiShell::ActivePanel(int Group) const
@@ -1723,19 +1802,33 @@ rect UiShell::OverlayRectsRect(int Group) const
 	return OverlayButtonRect(Group, 4);
 }
 
-rect UiShell::ContainerGearRect(int Container) const
+rect UiShell::ContainerButtonRect(int Container, int Slot) const
 {
 	if (!OverlayWindowed || Container < 0 || Container >= static_cast<int>(Workspace.Containers.size()) ||
-		!Workspace.Containers[Container].InUse)
+		!Workspace.Containers[Container].InUse || Slot < 0 || Slot >= HeaderWindowSlots)
 		return rect();
 
 	const rect Header = ContainerHeaderBounds(Workspace.Containers[Container].Bounds, Scale);
 	if (Header.width() < 90.f * Scale || Header.height() < 1.f)
 		return rect();
 
+	// Right to left: close, maximize, collapse. The gear and layout buttons sit left of these.
 	const float Size = 18.f * Scale;
-	const float Right = Header.right - 5.f * Scale - Size;
+	const float Gap = 2.f * Scale;
+	const float Right = Header.right - 5.f * Scale - Size - Slot * (Size + Gap);
 	const float Top = std::round(Header.center().y - Size * 0.5f);
+	return UiSnap(rect(Right - Size, Top, Right, Top + Size));
+}
+
+rect UiShell::ContainerGearRect(int Container) const
+{
+	const rect Collapse = ContainerButtonRect(Container, HeaderWindowSlots - 1);
+	if (Collapse.width() <= 0.f)
+		return rect();
+
+	const float Size = 18.f * Scale;
+	const float Right = Collapse.left - 6.f * Scale;
+	const float Top = Collapse.top;
 	return UiSnap(rect(Right - Size, Top, Right, Top + Size));
 }
 
@@ -1838,8 +1931,9 @@ void UiShell::LayoutSettings()
 	const size_t ColorCount = sizeof(ColorRoles) / sizeof(ColorRoles[0]);
 	const size_t ChipRows = (ThemeCount + 1) / 2;
 	const float GridHeight = static_cast<float>(ChipRows) * ChipHeight + static_cast<float>(ChipRows > 0 ? ChipRows - 1 : 0) * ChipGap;
+	const size_t ExtraCount = SettingsToggles.size();
 	const float LeftHeight = HeadingHeight + HeadingGap + GridHeight + SectionGap + HeadingHeight + HeadingGap +
-		ToggleRowHeight + SliderRowHeight * 2.f;
+		ToggleRowHeight + ToggleRowHeight * static_cast<float>(ExtraCount) + SliderRowHeight * 2.f;
 	const float RightHeight = HeadingHeight + HeadingGap + static_cast<float>(ColorCount) * (ColorRowHeight + ColorRowGap) +
 		12.f + ButtonHeight;
 	const float Width = (Pad * 2.f + LeftWidth + ColumnGap + RightWidth) * Scale;
@@ -1887,6 +1981,18 @@ void UiShell::LayoutSettings()
 	const float ToggleTop = std::round(L.GlassRow.center().y - 10.f * Scale);
 	L.GlassToggle = UiSnap(rect(ColumnRight - 40.f * Scale, ToggleTop, ColumnRight, ToggleTop + 20.f * Scale));
 	Y = L.GlassRow.bottom;
+
+	L.ExtraRows.clear();
+	L.ExtraToggles.clear();
+
+	for (size_t Index = 0; Index < ExtraCount; Index++)
+	{
+		const rect Row(ColumnLeft, Y, ColumnRight, Y + ToggleRowHeight * Scale);
+		const float ExtraTop = std::round(Row.center().y - 10.f * Scale);
+		L.ExtraRows.push_back(Row);
+		L.ExtraToggles.push_back(UiSnap(rect(ColumnRight - 40.f * Scale, ExtraTop, ColumnRight, ExtraTop + 20.f * Scale)));
+		Y = Row.bottom;
+	}
 
 	// Slider rows: label and value on the first line, the track centred in the lower part.
 	const auto SliderRow = [&](rect& Row, rect& Slider)
@@ -2290,6 +2396,11 @@ void UiShell::DrawGroupText(int Group)
 	if (Group >= static_cast<int>(GroupClips.size()))
 		return;
 
+	const GroupItem& Early = Workspace.Groups[Group];
+	if (Early.Container >= 0 && Early.Container < static_cast<int>(Workspace.Containers.size()) &&
+		Workspace.Containers[Early.Container].InUse && Workspace.Containers[Early.Container].Collapsed)
+		return;
+
 	const std::vector<rect> Cuts = GroupCuts(Group);
 
 	std::vector<rect> Clips = GroupClips[Group];
@@ -2364,8 +2475,16 @@ void UiShell::DrawGroup(int GroupIndex)
 		Fill.a = 1.f;
 
 	renderer::draw_filled_rounded_rect(Bounds, Radius, Fill);
+
+	if (GroupBackdrop)
+		GroupBackdrop(Bounds, Theme, Scale);
+
 	DrawTabStrip(GroupIndex);
 	DrawGroupContent(GroupIndex, Theme);
+
+	if (GroupForeground)
+		GroupForeground(GroupContentBounds(GroupIndex), Theme, Scale);
+
 	DrawFooter(GroupIndex, Theme);
 
 	// Floating windows and container panes both get an outline; the container's own frame is
@@ -2566,6 +2685,7 @@ void UiShell::OpenPicker(int Role)
 		return;
 
 	PickerRole = Role;
+	CustomPicker = false;
 	PickerOpen = true;
 
 	const color Value = ThemeBase.*(ColorRoles[Role].Field);
@@ -2590,9 +2710,91 @@ void UiShell::OpenPicker(int Role)
 	PickerHueBar = rect(Left + 14.f * Scale, PickerSv.bottom + 14.f * Scale, Left + Width - 14.f * Scale, PickerSv.bottom + 28.f * Scale);
 }
 
+void UiShell::OpenColorPicker(color Initial, std::function<void(color)> OnChange)
+{
+	PickerOpen = true;
+	CustomPicker = true;
+	PickerRole = -1;
+	CustomPickerValue = Initial;
+	CustomPickerOriginal = Initial;
+	CustomPickerChange = std::move(OnChange);
+	RgbToHsv(Initial, PickerHue, PickerSat, PickerVal);
+	PickerAlpha = Initial.a;
+	PickerTextureHue = -1.f;
+	PickerTextureVal = -1.f;
+
+	const float Width = 250.f * Scale;
+	const float Wheel = Width - 28.f * Scale;
+	const float Height = Wheel + 172.f * Scale;
+	const rect Anchor = ActiveGroup >= 0 && ActiveGroup < static_cast<int>(Workspace.Groups.size()) && Workspace.Groups[ActiveGroup].InUse
+		? Workspace.Groups[ActiveGroup].Bounds : rect(0.f, 0.f, ClientSize.x, ClientSize.y);
+	const float Gap = 10.f * Scale;
+
+	float Left = Anchor.right + Gap;
+	if (Left + Width > ClientSize.x - Gap)
+		Left = Anchor.left - Gap - Width;
+	Left = std::clamp(Left, Gap, std::max(Gap, ClientSize.x - Width - Gap));
+
+	const float Top = std::clamp(Anchor.top + 40.f * Scale, Gap, std::max(Gap, ClientSize.y - Height - Gap));
+	PickerRect = rect(Left, Top, Left + Width, Top + Height);
+	PickerSv = rect(Left + 14.f * Scale, Top + 44.f * Scale, Left + 14.f * Scale + Wheel, Top + 44.f * Scale + Wheel);
+	PickerHueBar = rect(Left + 14.f * Scale, PickerSv.bottom + 14.f * Scale, Left + 14.f * Scale + Wheel, PickerSv.bottom + 28.f * Scale);
+
+	const float ButtonTop = PickerHueBar.bottom + 52.f * Scale;
+	const float ButtonWidth = 84.f * Scale;
+	PickerReset = UiSnap(rect(PickerSv.left, ButtonTop, PickerSv.left + ButtonWidth, ButtonTop + 30.f * Scale));
+	PickerApply = UiSnap(rect(PickerRect.right - 14.f * Scale - ButtonWidth, ButtonTop, PickerRect.right - 14.f * Scale, ButtonTop + 30.f * Scale));
+
+	BuildPickerTextures();
+}
+
 void UiShell::BuildPickerTextures()
 {
 	const int SvSize = 192;
+
+	if (CustomPicker)
+	{
+		if (!PickerSvTexture)
+			PickerSvTexture = renderer::create_texture_dynamic(SvSize, SvSize);
+
+		if (PickerSvTexture && (PickerTextureVal < 0.f || std::fabs(PickerVal - PickerTextureVal) > 0.0005f))
+		{
+			std::vector<uint32_t> Pixels(SvSize * SvSize);
+			const float Center = static_cast<float>(SvSize - 1) * 0.5f;
+			const float Radius = std::max(1.f, Center);
+
+			for (int Y = 0; Y < SvSize; Y++)
+			{
+				for (int X = 0; X < SvSize; X++)
+				{
+					const float DX = (static_cast<float>(X) - Center) / Radius;
+					const float DY = (static_cast<float>(Y) - Center) / Radius;
+					const float Distance = std::sqrt(DX * DX + DY * DY);
+
+					if (Distance > 1.f)
+					{
+						Pixels[Y * SvSize + X] = 0;
+						continue;
+					}
+
+					float Hue = std::atan2(DY, DX) / 6.28318530718f;
+					if (Hue < 0.f)
+						Hue += 1.f;
+
+					const color Value = HsvToRgb(Hue, std::clamp(Distance, 0.f, 1.f), PickerVal);
+					const uint32_t R = static_cast<uint32_t>(std::clamp(Value.r, 0.f, 1.f) * 255.f + 0.5f);
+					const uint32_t G = static_cast<uint32_t>(std::clamp(Value.g, 0.f, 1.f) * 255.f + 0.5f);
+					const uint32_t B = static_cast<uint32_t>(std::clamp(Value.b, 0.f, 1.f) * 255.f + 0.5f);
+					Pixels[Y * SvSize + X] = (255u << 24) | (B << 16) | (G << 8) | R;
+				}
+			}
+
+			if (renderer::update_texture(PickerSvTexture, Pixels.data(), SvSize * 4))
+				PickerTextureVal = PickerVal;
+		}
+
+		return;
+	}
 
 	if (!PickerSvTexture)
 		PickerSvTexture = renderer::create_texture_dynamic(SvSize, SvSize);
@@ -2644,6 +2846,15 @@ void UiShell::BuildPickerTextures()
 
 void UiShell::UpdatePickerColor()
 {
+	if (CustomPicker)
+	{
+		color Value = HsvToRgb(PickerHue, PickerSat, PickerVal);
+		Value.a = PickerAlpha;
+		CustomPickerValue = Value;
+		BuildPickerTextures();
+		return;
+	}
+
 	if (PickerRole < 0 || PickerRole >= static_cast<int>(sizeof(ColorRoles) / sizeof(ColorRoles[0])))
 		return;
 
@@ -2657,18 +2868,18 @@ void UiShell::UpdatePickerColor()
 
 void UiShell::DrawColorPicker()
 {
-	if (!PickerOpen || PickerRole < 0 || PickerRole >= static_cast<int>(sizeof(ColorRoles) / sizeof(ColorRoles[0])))
+	if (!PickerOpen || (!CustomPicker && (PickerRole < 0 || PickerRole >= static_cast<int>(sizeof(ColorRoles) / sizeof(ColorRoles[0])))))
 		return;
 
 	const UiTheme& Theme = CurrentTheme();
-	const color Value = ThemeBase.*(ColorRoles[PickerRole].Field);
+	const color Value = CustomPicker ? CustomPickerValue : ThemeBase.*(ColorRoles[PickerRole].Field);
 
 	renderer::draw_filled_rounded_rect(PickerRect, 10.f * Scale, Opaque(Theme.Menu));
 	renderer::draw_rounded_rect(PickerRect, 10.f * Scale, 1.f * Scale, Theme.MenuBorder);
 
 	const float TitleSize = 12.5f * Scale;
 	renderer::draw_text(vec2(PickerRect.left + 14.f * Scale, PickerRect.top + 12.f * Scale), TitleSize, text_align::left,
-		ColorRoles[PickerRole].Name, Theme.Text);
+		CustomPicker ? L"Color" : ColorRoles[PickerRole].Name, Theme.Text);
 
 	const rect Preview(PickerSv.left, PickerHueBar.bottom + 14.f * Scale, PickerSv.left + 54.f * Scale,
 		PickerHueBar.bottom + 42.f * Scale);
@@ -2686,26 +2897,77 @@ void UiShell::DrawColorPicker()
 	else
 		renderer::draw_filled_rect(PickerSv, Theme.MenuHover);
 
-	if (PickerHueTexture)
+	if (CustomPicker)
+	{
+		// Value bar: dark to full value at the selected hue/saturation.
+		constexpr int Steps = 48;
+		for (int Step = 0; Step < Steps; Step++)
+		{
+			const color Strip = HsvToRgb(PickerHue, PickerSat,
+				(static_cast<float>(Step) + 0.5f) / static_cast<float>(Steps));
+			const float Left = PickerHueBar.left + PickerHueBar.width() * static_cast<float>(Step) / static_cast<float>(Steps);
+			const float Right = PickerHueBar.left + PickerHueBar.width() * static_cast<float>(Step + 1) / static_cast<float>(Steps);
+			renderer::draw_filled_rect(rect(Left, PickerHueBar.top, Right, PickerHueBar.bottom), Strip);
+		}
+	}
+	else if (PickerHueTexture)
+	{
 		renderer::draw_image(PickerHueTexture, PickerHueBar, color(1.f, 1.f, 1.f, 1.f));
+	}
 
 	renderer::draw_rect(PickerSv, 1.f * Scale, Theme.MenuBorder);
 	renderer::draw_rounded_rect(PickerHueBar, 3.f * Scale, 1.f * Scale, Theme.MenuBorder);
 
-	const vec2 SvPoint(PickerSv.left + PickerSat * PickerSv.width(), PickerSv.top + (1.f - PickerVal) * PickerSv.height());
-	renderer::draw_circle(SvPoint, 5.f * Scale, 2.f * Scale, color(0.f, 0.f, 0.f, 0.85f));
-	renderer::draw_circle(SvPoint, 5.f * Scale, 1.f * Scale, color(1.f, 1.f, 1.f, 1.f));
+	if (CustomPicker)
+	{
+		const vec2 Center = PickerSv.center();
+		const float Radius = PickerSv.width() * 0.5f;
+		const float Angle = PickerHue * 6.28318530718f;
+		const vec2 Point(Center.x + std::cos(Angle) * Radius * PickerSat,
+			Center.y + std::sin(Angle) * Radius * PickerSat);
 
-	const float HueX = PickerHueBar.left + PickerHue * PickerHueBar.width();
-	renderer::draw_filled_rect(rect(HueX - 1.5f * Scale, PickerHueBar.top - 2.f * Scale,
-		HueX + 1.5f * Scale, PickerHueBar.bottom + 2.f * Scale), color(1.f, 1.f, 1.f, 1.f));
-	renderer::draw_rect(rect(HueX - 2.5f * Scale, PickerHueBar.top - 3.f * Scale,
-		HueX + 2.5f * Scale, PickerHueBar.bottom + 3.f * Scale), 1.f * Scale, color(0.f, 0.f, 0.f, 0.7f));
+		renderer::draw_circle(Point, 5.f * Scale, 2.f * Scale, color(0.f, 0.f, 0.f, 0.85f));
+		renderer::draw_circle(Point, 5.f * Scale, 1.f * Scale, color(1.f, 1.f, 1.f, 1.f));
+
+		const float ValueX = PickerHueBar.left + PickerVal * PickerHueBar.width();
+		renderer::draw_filled_rect(rect(ValueX - 1.5f * Scale, PickerHueBar.top - 2.f * Scale,
+			ValueX + 1.5f * Scale, PickerHueBar.bottom + 2.f * Scale), color(1.f, 1.f, 1.f, 1.f));
+		renderer::draw_rect(rect(ValueX - 2.5f * Scale, PickerHueBar.top - 3.f * Scale,
+			ValueX + 2.5f * Scale, PickerHueBar.bottom + 3.f * Scale), 1.f * Scale, color(0.f, 0.f, 0.f, 0.7f));
+	}
+	else
+	{
+		const vec2 SvPoint(PickerSv.left + PickerSat * PickerSv.width(), PickerSv.top + (1.f - PickerVal) * PickerSv.height());
+		renderer::draw_circle(SvPoint, 5.f * Scale, 2.f * Scale, color(0.f, 0.f, 0.f, 0.85f));
+		renderer::draw_circle(SvPoint, 5.f * Scale, 1.f * Scale, color(1.f, 1.f, 1.f, 1.f));
+
+		const float HueX = PickerHueBar.left + PickerHue * PickerHueBar.width();
+		renderer::draw_filled_rect(rect(HueX - 1.5f * Scale, PickerHueBar.top - 2.f * Scale,
+			HueX + 1.5f * Scale, PickerHueBar.bottom + 2.f * Scale), color(1.f, 1.f, 1.f, 1.f));
+		renderer::draw_rect(rect(HueX - 2.5f * Scale, PickerHueBar.top - 3.f * Scale,
+			HueX + 2.5f * Scale, PickerHueBar.bottom + 3.f * Scale), 1.f * Scale, color(0.f, 0.f, 0.f, 0.7f));
+	}
 
 	renderer::draw_filled_rounded_rect(Preview, 5.f * Scale, Value);
 	renderer::draw_rounded_rect(Preview, 5.f * Scale, 1.f * Scale, Theme.MenuBorder);
 	renderer::draw_text_f(vec2(Preview.right + 12.f * Scale, PreviewTop), PreviewSize, text_align::left, Theme.Text,
 		L"#%02X%02X%02X", Red, Green, Blue);
+
+	if (CustomPicker)
+	{
+		const auto DrawButton = [&](const rect& Bounds, const wchar_t* Label, bool Primary)
+		{
+			const bool Hovered = MouseInside && PointInRect(Bounds, Mouse);
+			const color Fill = Primary ? Theme.Accent : (Hovered ? Theme.TabHover : Theme.MenuHover);
+			renderer::draw_filled_rounded_rect(Bounds, 5.f * Scale, Fill);
+			renderer::draw_rounded_rect(Bounds, 5.f * Scale, 1.f * Scale, Theme.MenuBorder);
+			renderer::draw_text(vec2(Bounds.center().x, Bounds.center().y - renderer::line_height(11.f * Scale) * 0.5f),
+				11.f * Scale, text_align::center, Label, Primary ? UiInkOn(Theme.Accent) : Theme.Text);
+		};
+
+		DrawButton(PickerReset, L"Reset", false);
+		DrawButton(PickerApply, L"Apply", true);
+	}
 
 	const rect Close = PickerCloseRect();
 	const bool CloseHover = MouseInside && PointInRect(Close, Mouse);
@@ -2775,10 +3037,38 @@ void UiShell::DrawContainer(int ContainerIndex)
 				Rects.center().x + Glyph * 0.5f, Rects.center().y + Glyph * 0.5f),
 				OnRects || DebugRects ? Theme.Text : Theme.Muted, 1.2f * Scale);
 		}
+
+		// Window controls: close, maximize/restore, collapse/expand. Without these a split window
+		// had no chrome at all once its panes were wrapped in a floating container.
+		const CaptionGlyph Glyphs[HeaderWindowSlots] =
+		{
+			CaptionGlyph::Close,
+			Container.Maximized ? CaptionGlyph::Restore : CaptionGlyph::Maximize,
+			Container.Collapsed ? CaptionGlyph::Expand : CaptionGlyph::Minimize
+		};
+
+		for (int Slot = 0; Slot < HeaderWindowSlots; Slot++)
+		{
+			const rect Button = ContainerButtonRect(ContainerIndex, Slot);
+			if (Button.width() <= 0.f)
+				continue;
+
+			const bool Hovered = HeaderHover && PointInRect(Button, Mouse);
+			const bool CloseButton = Slot == 0;
+
+			if (Hovered)
+				renderer::draw_filled_rounded_rect(Button, 4.f * Scale, CloseButton ? Theme.Danger : Theme.TabHover);
+
+			DrawCaptionGlyph(Glyphs[Slot], Button.center(),
+				Hovered ? (CloseButton ? UiInkOn(Theme.Danger) : Theme.Text) : Theme.Muted);
+		}
 	}
 
-	DrawNode(Container.Root);
-	DrawDividers(Container.Root);
+	if (!Container.Collapsed)
+	{
+		DrawNode(Container.Root);
+		DrawDividers(Container.Root);
+	}
 
 	renderer::draw_rounded_rect(Bounds, Radius, 1.f, UiMix(Theme.Border, Theme.Muted, 0.25f));
 }
@@ -3509,6 +3799,25 @@ void UiShell::DrawSettings()
 	const float KnobX = GlassMode ? Track.right - Track.height() * 0.5f : Track.left + Track.height() * 0.5f;
 	renderer::draw_filled_circle(vec2(KnobX, Track.center().y), 6.f * Scale, GlassMode ? UiInkOn(Theme.Accent) : Theme.Muted);
 
+	for (size_t Index = 0; Index < SettingsToggles.size() && Index < L.ExtraRows.size(); Index++)
+	{
+		const HostToggle& Toggle = SettingsToggles[Index];
+		const rect Row = L.ExtraRows[Index];
+		const bool On = Toggle.Get ? Toggle.Get() : false;
+
+		renderer::draw_text(vec2(Row.left, Row.center().y - renderer::line_height(RowText) * 0.5f), RowText,
+			text_align::left, Toggle.Label.c_str(), Theme.Text);
+
+		const rect ExtraTrack = L.ExtraToggles[Index];
+		if (On)
+			renderer::draw_filled_rounded_rect(ExtraTrack, ExtraTrack.height() * 0.5f, Opaque(Theme.Accent));
+		else
+			UiFramedRoundedRect(ExtraTrack, ExtraTrack.height() * 0.5f, Hair, UiMix(Edge, Opaque(Theme.Muted), 0.35f), Raised);
+
+		const float ExtraKnob = On ? ExtraTrack.right - ExtraTrack.height() * 0.5f : ExtraTrack.left + ExtraTrack.height() * 0.5f;
+		renderer::draw_filled_circle(vec2(ExtraKnob, ExtraTrack.center().y), 6.f * Scale, On ? UiInkOn(Theme.Accent) : Theme.Muted);
+	}
+
 	const auto SliderRow = [&](rect Row, rect Slider, const wchar_t* Label, float Value, float Fraction)
 	{
 		const color Ink = GlassMode ? Theme.Text : Theme.Muted;
@@ -3788,6 +4097,120 @@ void UiShell::CloseWindowGroup(int Group)
 	const std::function<void()> Close = OverlayClose;
 	if (Close)
 		Close();
+}
+
+void UiShell::CloseContainerWindow(int Container)
+{
+	if (Container < 0 || Container >= static_cast<int>(Workspace.Containers.size()) ||
+		!Workspace.Containers[Container].InUse)
+		return;
+
+	std::vector<int> Panels;
+	for (const GroupItem& Group : Workspace.Groups)
+	{
+		if (Group.InUse && Group.Container == Container)
+			Panels.insert(Panels.end(), Group.Panels.begin(), Group.Panels.end());
+	}
+
+	if (Panels.empty())
+		return;
+
+	// Hand the tabs back to the topmost other window, matching a standalone close. Closing the
+	// last window closes the overlay itself.
+	int Target = -1;
+	for (int Ref : Workspace.WindowOrder)
+	{
+		if (IsContainerWindow(Ref))
+		{
+			const int Other = ContainerFromWindowRef(Ref);
+			if (Other == Container)
+				continue;
+
+			const int First = Workspace.FirstGroupInContainer(Other);
+			if (First >= 0)
+				Target = First;
+		}
+		else if (Ref >= 0 && Ref < static_cast<int>(Workspace.Groups.size()) &&
+			Workspace.Groups[Ref].InUse && Workspace.Groups[Ref].Container != Container)
+		{
+			Target = Ref;
+		}
+	}
+
+	if (Target >= 0)
+	{
+		for (int Panel : Panels)
+		{
+			if (Panel < 0 || Panel >= static_cast<int>(Workspace.Panels.size()) || !Workspace.Panels[Panel].Open)
+				continue;
+
+			const int Group = Workspace.Panels[Panel].Group;
+			if (Group < 0 || Group >= static_cast<int>(Workspace.Groups.size()) ||
+				Workspace.Groups[Group].Container != Container)
+				continue;
+
+			Workspace.DockPanel(Panel, Target, DockZone::Center,
+				static_cast<int>(Workspace.Groups[Target].Panels.size()));
+		}
+
+		ActiveGroup = Target;
+		return;
+	}
+
+	const std::function<void()> Close = OverlayClose;
+	if (Close)
+		Close();
+}
+
+void UiShell::ToggleMaximizeContainer(int Container)
+{
+	if (Container < 0 || Container >= static_cast<int>(Workspace.Containers.size()) ||
+		!Workspace.Containers[Container].InUse)
+		return;
+
+	ContainerItem& Item = Workspace.Containers[Container];
+	const rect Current = Item.AnimRemaining > 0.f ? Item.TargetBounds : Item.Bounds;
+
+	if (Item.Maximized)
+	{
+		Item.Maximized = false;
+		Item.Collapsed = false;
+		Workspace.AnimateContainerTo(Container, Item.RestoreBounds);
+		return;
+	}
+
+	Item.RestoreBounds = Item.Collapsed
+		? rect(Current.left, Current.top, Current.right, Current.top + Item.ExpandedHeight)
+		: Current;
+	Item.Collapsed = false;
+	Item.Maximized = true;
+	Workspace.MoveContainerToFront(Container);
+	Workspace.AnimateContainerTo(Container, WorkspaceRect);
+}
+
+void UiShell::ToggleCollapseContainer(int Container)
+{
+	if (Container < 0 || Container >= static_cast<int>(Workspace.Containers.size()) ||
+		!Workspace.Containers[Container].InUse)
+		return;
+
+	ContainerItem& Item = Workspace.Containers[Container];
+	const rect Current = Item.AnimRemaining > 0.f ? Item.TargetBounds : Item.Bounds;
+
+	if (Item.Collapsed)
+	{
+		Item.Collapsed = false;
+		Workspace.AnimateContainerTo(Container,
+			rect(Current.left, Current.top, Current.right, Current.top + Item.ExpandedHeight));
+		return;
+	}
+
+	// Collapsed windows keep the container header (grip, settings and window buttons).
+	Item.ExpandedHeight = Current.height();
+	Item.CollapsedHeight = std::round(ContainerHeaderBounds(rect(), Scale).height() + 8.f * Scale);
+	Item.Collapsed = true;
+	Workspace.AnimateContainerTo(Container,
+		rect(Current.left, Current.top, Current.right, Current.top + Item.CollapsedHeight));
 }
 
 void UiShell::HandleGroupPress(int GroupIndex, vec2 Point, bool Floating)
@@ -4256,7 +4679,15 @@ void UiShell::UpdateHoverCursor(vec2 Point)
 			if (!PointInRect(Item.Bounds, Point))
 				continue;
 
-			if (PointInRect(ContainerGearRect(Container), Point) || PointInRect(ContainerRectsRect(Container), Point))
+			bool OnButton = false;
+			for (int Slot = 0; Slot < HeaderWindowSlots; Slot++)
+			{
+				const rect Button = ContainerButtonRect(Container, Slot);
+				if (Button.width() > 0.f && PointInRect(Button, Point))
+					OnButton = true;
+			}
+
+			if (OnButton || PointInRect(ContainerGearRect(Container), Point) || PointInRect(ContainerRectsRect(Container), Point))
 				return;
 
 			if (PointInRect(ContainerHeaderBounds(Item.Bounds, Scale), Point))
@@ -4309,6 +4740,32 @@ void UiShell::OnMouseMove(vec2 Point)
 		if (PanelContent* Content = ContentForPanel(ContentDragPanel))
 			Content->OnMouseMove(Point, ContentDragNode, ContentDragKind);
 
+		return;
+	}
+
+	if (PickerOpen && CustomPicker && DraggingPickerSv)
+	{
+		const vec2 Center = PickerSv.center();
+		const float Radius = std::max(1.f, PickerSv.width() * 0.5f);
+		const float DX = (Point.x - Center.x) / Radius;
+		const float DY = (Point.y - Center.y) / Radius;
+		const float Distance = std::sqrt(DX * DX + DY * DY);
+
+		PickerSat = std::clamp(Distance, 0.f, 1.f);
+
+		float Hue = std::atan2(DY, DX) / 6.28318530718f;
+		if (Hue < 0.f)
+			Hue += 1.f;
+
+		PickerHue = Hue;
+		UpdatePickerColor();
+		return;
+	}
+
+	if (PickerOpen && CustomPicker && DraggingPickerHue)
+	{
+		PickerVal = std::clamp((Point.x - PickerHueBar.left) / std::max(1.f, PickerHueBar.width()), 0.f, 1.f);
+		UpdatePickerColor();
 		return;
 	}
 
@@ -4470,6 +4927,61 @@ void UiShell::OnMouseDown(vec2 Point)
 
 	if (PickerOpen)
 	{
+		if (CustomPicker && PointInRect(PickerApply, Point))
+		{
+			if (CustomPickerChange)
+				CustomPickerChange(CustomPickerValue);
+
+			PickerOpen = false;
+			DraggingPickerSv = false;
+			DraggingPickerHue = false;
+			return;
+		}
+
+		if (CustomPicker && PointInRect(PickerReset, Point))
+		{
+			CustomPickerValue = CustomPickerOriginal;
+			RgbToHsv(CustomPickerOriginal, PickerHue, PickerSat, PickerVal);
+			PickerAlpha = CustomPickerOriginal.a;
+			PickerTextureVal = -1.f;
+			BuildPickerTextures();
+			return;
+		}
+
+		if (CustomPicker && PointInRect(PickerSv, Point))
+		{
+			const vec2 Center = PickerSv.center();
+			const float Radius = std::max(1.f, PickerSv.width() * 0.5f);
+			const float DX = (Point.x - Center.x) / Radius;
+			const float DY = (Point.y - Center.y) / Radius;
+			const float Distance = std::sqrt(DX * DX + DY * DY);
+
+			if (Distance <= 1.f)
+			{
+				DraggingPickerSv = true;
+				DraggingPickerHue = false;
+				PickerSat = std::clamp(Distance, 0.f, 1.f);
+
+				float Hue = std::atan2(DY, DX) / 6.28318530718f;
+				if (Hue < 0.f)
+					Hue += 1.f;
+
+				PickerHue = Hue;
+				UpdatePickerColor();
+			}
+
+			return;
+		}
+
+		if (CustomPicker && PointInRect(PickerHueBar, Point))
+		{
+			DraggingPickerHue = true;
+			DraggingPickerSv = false;
+			PickerVal = std::clamp((Point.x - PickerHueBar.left) / std::max(1.f, PickerHueBar.width()), 0.f, 1.f);
+			UpdatePickerColor();
+			return;
+		}
+
 		if (PointInRect(PickerSv, Point))
 		{
 			DraggingPickerSv = true;
@@ -4525,6 +5037,18 @@ void UiShell::OnMouseDown(vec2 Point)
 		{
 			GlassMode = !GlassMode;
 			ApplyGlass();
+			return;
+		}
+
+		for (size_t Index = 0; Index < SettingsToggles.size() && Index < L.ExtraRows.size(); Index++)
+		{
+			if (!PointInRect(L.ExtraRows[Index], Point))
+				continue;
+
+			HostToggle& Toggle = SettingsToggles[Index];
+			const bool On = Toggle.Get ? Toggle.Get() : false;
+			if (Toggle.Set)
+				Toggle.Set(!On);
 			return;
 		}
 
@@ -4622,6 +5146,24 @@ void UiShell::OnMouseDown(vec2 Point)
 
 			if (OverlayWindowed)
 			{
+				for (int Slot = 0; Slot < HeaderWindowSlots; Slot++)
+				{
+					const rect Button = ContainerButtonRect(Container, Slot);
+					if (Button.width() <= 0.f || !PointInRect(Button, Point))
+						continue;
+
+					Drag = DragInfo{};
+
+					if (Slot == 0)
+						CloseContainerWindow(Container);
+					else if (Slot == 1)
+						ToggleMaximizeContainer(Container);
+					else
+						ToggleCollapseContainer(Container);
+
+					return;
+				}
+
 				if (PointInRect(ContainerGearRect(Container), Point))
 				{
 					SettingsOpen = !SettingsOpen;
