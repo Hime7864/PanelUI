@@ -126,6 +126,8 @@ struct UiStyle
 	UiPaint TextColor;
 	float FontSize = 13.f;
 	UiAlign TextAlign = UiAlign::Start;
+	// Pressable widgets draw no chrome (fill, border, hover wash): the node's painters own every pixel.
+	bool Flat = false;
 };
 
 struct UiWrapCache
@@ -167,6 +169,8 @@ struct UiNode
 	std::wstring FontName;
 	// Optional custom painting, invoked after the widget's own shapes with its final bounds.
 	std::function<void(const rect&, const UiTheme&, float)> Paint;
+	// Same as Paint but also receives the hover state and the pointer; takes precedence when set.
+	std::function<void(const rect&, const UiTheme&, float, bool, vec2)> PaintHovered;
 	int Parent = -1;
 	std::vector<int> Children;
 	rect Bounds;
@@ -335,6 +339,8 @@ public:
 	// Thin strip that reports pointer drags along one axis in 96-DPI units. Vertical handles report
 	// horizontal deltas (table column resizing); horizontal handles report vertical deltas (row resizing).
 	int DragHandle(int Parent, bool Vertical, float Thickness);
+	// Resize cursor for a drag handle under Point, or null when the point is over no handle.
+	LPCWSTR CursorAt(vec2 Point) const;
 
 	void SetVisible(int Node, bool Visible);
 	void SetEnabled(int Node, bool Enabled);
@@ -403,7 +409,10 @@ private:
 	rect ContentArea;
 	int Pressed = -1;
 	int Focused = -1;
+	int ActiveDragNode = -1;
+	int ActiveDragKind = 0;
 	float ScrollGrab = 0.f;
+	float DragOvershoot = 0.f;
 	vec2 DragLast;
 	int ResizeTableNode = -1;
 	int ResizeTableColumn = -1;

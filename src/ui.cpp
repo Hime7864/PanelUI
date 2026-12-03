@@ -345,6 +345,11 @@ void UiShell::SetGroupForeground(std::function<void(const rect&, const UiTheme&,
 	GroupForeground = std::move(Painter);
 }
 
+void UiShell::SetWindowOverlay(std::function<void()> Painter)
+{
+	WindowOverlay = std::move(Painter);
+}
+
 void UiShell::AddSettingsToggle(std::wstring Label, std::function<bool()> Get, std::function<void(bool)> Set)
 {
 	SettingsToggles.push_back({ std::move(Label), std::move(Get), std::move(Set) });
@@ -474,6 +479,47 @@ color UiShell::AccentColor() const
 void UiShell::SetStartupLayout(std::vector<UiPanelInit> Panels)
 {
 	StartupPanels = std::move(Panels);
+	StartupLayoutSet = true;
+}
+
+int UiShell::OpenPanel(UiPanelInit Panel)
+{
+	if (!Ready)
+	{
+		StartupPanels.push_back(std::move(Panel));
+		return -1;
+	}
+
+	int Group = -1;
+	if (Panel.Floating)
+	{
+		rect Bounds = Panel.FloatBounds;
+		if (Bounds.width() < 10.f || Bounds.height() < 10.f)
+			Bounds = rect(120.f, 120.f, 480.f, 400.f);
+		Group = Workspace.CreateFloatingGroup(Bounds);
+	}
+	else
+	{
+		if (Workspace.Root < 0)
+			Workspace.EnsureGroup(WorkspaceRect);
+		Group = Workspace.DefaultGroup();
+	}
+
+	const int Created = CreatePanelWithContent(Panel.Title, Group, Panel.Activate, Panel.Build);
+	if (Created < 0)
+		return -1;
+
+	if (!Panel.Floating && Panel.Zone != DockZone::Center && Created < static_cast<int>(Workspace.Panels.size()) &&
+		Workspace.Panels[Created].Group >= 0)
+	{
+		Workspace.DockPanel(Created, Group, Panel.Zone, 0);
+		if (Panel.Share != 0.5f)
+			Workspace.SetGroupShare(Workspace.Panels[Created].Group, Panel.Share);
+	}
+
+	ActiveGroup = Created < static_cast<int>(Workspace.Panels.size()) && Workspace.Panels[Created].Group >= 0
+		? Workspace.Panels[Created].Group : Group;
+	return Created;
 }
 
 void UiShell::SetTitle(std::wstring Value)
@@ -578,7 +624,7 @@ void UiShell::EnsureStartup()
 
 	std::vector<UiPanelInit> Layout = StartupPanels;
 
-	if (Layout.empty())
+	if (Layout.empty() && !StartupLayoutSet)
 	{
 		// Nothing registered by the host: one empty panel keeps the shell usable.
 		UiPanelInit Default;
@@ -2128,6 +2174,9 @@ void UiShell::Frame()
 
 	if (DebugRects)
 		DrawDebugOverlay();
+
+	if (WindowOverlay)
+		WindowOverlay();
 
 	renderer::end_scene(false);
 }
@@ -5661,21 +5710,38 @@ void UiShell::OnRightMouseDown(vec2 Point)
 
 LPCWSTR UiShell::CursorName() const
 {
-	switch (HoverCursor)
+	if (HoverCursor != 0)
 	{
-	case 1:
-		return IDC_SIZEWE;
-	case 2:
-		return IDC_SIZENS;
-	case 3:
-		return IDC_SIZENWSE;
-	case 4:
-		return IDC_SIZENESW;
-	case 5:
-		return IDC_SIZEALL;
-	default:
-		return IDC_ARROW;
+		switch (HoverCursor)
+		{
+		case 1:
+			return IDC_SIZEWE;
+		case 2:
+			return IDC_SIZENS;
+		case 3:
+			return IDC_SIZENWSE;
+		case 4:
+			return IDC_SIZENESW;
+		case 5:
+			return IDC_SIZEALL;
+		default:
+			break;
+		}
 	}
+
+	// Content widgets own their cursor while the pointer is over them (drag handles report resize).
+	if (Window)
+	{
+		const int Group = Workspace.GroupAt(Mouse);
+		const int Panel = Group >= 0 ? ActivePanel(Group) : -1;
+		if (Panel >= 0 && Panel < static_cast<int>(PanelContents.size()) && PanelContents[Panel])
+		{
+			if (LPCWSTR ContentCursor = PanelContents[Panel]->CursorAt(Mouse))
+				return ContentCursor;
+		}
+	}
+
+	return IDC_ARROW;
 }
 
 LRESULT UiShell::HitTest(vec2 Point) const

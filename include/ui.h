@@ -53,6 +53,8 @@ public:
 	// panel-bound effects such as the fluid simulation.
 	rect PrimaryGroupBounds() const;
 	color AccentColor() const;
+	// Effective palette after glass tinting and theme selection.
+	const UiTheme& CurrentTheme() const;
 	// True when this panel's content is actually drawn: the panel is open, its group is not
 	// collapsed, and it is the active tab (a lone pane in a container is always active).
 	// Used by overlay hosts to skip per-frame model sync for hidden tabs.
@@ -62,6 +64,9 @@ public:
 	bool IsLiveContent(const PanelContent* Content) const;
 	void Frame();
 	void SetStartupLayout(std::vector<UiPanelInit> Panels);
+	// Adds a panel to the running workspace; the first call creates the dock area if the shell has
+	// none. Before Initialize the panel is queued as part of the startup layout instead.
+	int OpenPanel(UiPanelInit Panel);
 	void SetTitle(std::wstring Value);
 	// Content factory for tabs created by the shell ("+", New Panel, tab menu New panel).
 	// Unset means those tabs open empty.
@@ -114,6 +119,9 @@ public:
 	// Painted over the content shapes and under the content text, clipped to the content area. Hosts
 	// use it for a faint second fluid pass that keeps the marbling visible across cards.
 	void SetGroupForeground(std::function<void(const rect&, const UiTheme&, float)> Painter);
+	// Painted over the finished frame, above the shell chrome and popups, just before presentation.
+	// Hosts use it for window-level indicators such as a drag-and-drop highlight.
+	void SetWindowOverlay(std::function<void()> Painter);
 
 private:
 	enum class CaptionGlyph
@@ -174,7 +182,6 @@ private:
 	void DrawOverlayClippedText(vec2 Point, float Size, const wchar_t* Text, color Tint) const;
 	void DrawTooltip();
 	rect PickerCloseRect() const;
-	const UiTheme& CurrentTheme() const;
 	void DrawAppBar();
 	void CollectGroups(int Node);
 	void BuildGroupClips();
@@ -304,6 +311,7 @@ private:
 	std::function<void()> AppBarClick;
 	std::function<void(const rect&, const UiTheme&, float)> GroupBackdrop;
 	std::function<void(const rect&, const UiTheme&, float)> GroupForeground;
+	std::function<void()> WindowOverlay;
 	bool GlassMode = true;
 	bool DraggingGlass = false;
 	bool DraggingSurface = false;
@@ -363,6 +371,7 @@ private:
 	std::vector<std::function<void(PanelContent&)>> PanelBuilds;
 	std::vector<std::wstring> PendingRefresh;
 	std::vector<UiPanelInit> StartupPanels;
+	bool StartupLayoutSet = false;
 	vec2 Mouse;
 	float Scale = 1.f;
 	vec2 ClientSize;

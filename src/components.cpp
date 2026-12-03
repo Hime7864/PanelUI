@@ -58,26 +58,29 @@ color UiThemeColor(const UiTheme& Theme, UiColorRole Role)
 
 int UiCard(PanelContent& Content, int Parent, float Padding, float Gap)
 {
+	// The card keeps its inner padding but is square: no rounded corners.
 	const int Card = Content.Container(Parent, UiFlow::Vertical, Padding, Gap);
 	UiStyle& Style = Content.Node(Card).Style;
 	Style.Background = UiPaint{};
 	Style.Border = UiPaint{};
-	Style.Radius = CardRadius;
+	Style.Radius = 0.f;
 	// A card is a self-contained surface: children that cannot fit are cut at its edge instead of
 	// painting over the card next to it.
 	Style.Clip = true;
 
 	Content.Node(Card).Paint = [](const rect& Bounds, const UiTheme& Theme, float Scale)
 	{
-		const float Radius = CardRadius * Scale;
-
-		// Flat surface: the panel tone nudged toward the header tone and a touch more opaque, with a
-		// hairline outline. No shadow, sheen or glow.
+		// Flat surface: the panel tone nudged toward the header tone and a touch more opaque. Only the
+		// top and bottom edges carry a hairline; the vertical (side) borders are omitted.
 		color Fill = UiMix(Theme.Panel, Theme.Header, 0.35f);
 		Fill.a = std::min(1.f, std::max(Theme.Panel.a, Theme.Header.a) + 0.08f);
 
-		renderer::draw_filled_rounded_rect(Bounds, Radius, Fill);
-		renderer::draw_rounded_rect(Bounds, Radius, 1.f * Scale, Fade(UiMix(Theme.Border, Theme.Text, 0.08f), 0.9f));
+		renderer::draw_filled_rect(Bounds, Fill);
+
+		const float Hair = std::max(1.f, std::round(Scale));
+		const color Edge = Fade(UiMix(Theme.Border, Theme.Text, 0.08f), 0.9f);
+		renderer::draw_filled_rect(rect(Bounds.left, Bounds.top, Bounds.right, Bounds.top + Hair), Edge);
+		renderer::draw_filled_rect(rect(Bounds.left, Bounds.bottom - Hair, Bounds.right, Bounds.bottom), Edge);
 	};
 
 	return Card;

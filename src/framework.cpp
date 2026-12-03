@@ -2151,6 +2151,12 @@ void PanelContent::LayoutFlow(int Node, bool Vertical)
 	{
 		const float TotalContent = FixedTotal + GapTotal + Pad * 2.f;
 		Parent.ScrollMax = std::max(0.f, TotalContent - Parent.Bounds.height());
+
+		// While a resize grip is being dragged, keep the offset pinned even after the content stops
+		// overflowing: clamping here would snap the content and detach the grip from the cursor.
+		if (ActiveDragKind == 4 && Parent.Scroll > Parent.ScrollMax)
+			Parent.ScrollMax = Parent.Scroll;
+
 		Parent.Scroll = std::clamp(Parent.Scroll, 0.f, Parent.ScrollMax);
 	}
 	else
@@ -2761,6 +2767,18 @@ int PanelContent::TooltipAt(vec2 Point) const
 	return TooltipNode(RootNode, Point);
 }
 
+LPCWSTR PanelContent::CursorAt(vec2 Point) const
+{
+	for (const UiNode& Item : Nodes)
+	{
+		if (!Item.Visible || Item.Kind != UiNodeKind::DragHandle || !HasArea(Item.Bounds))
+			continue;
+		if (PointInRect(Item.Bounds, Point))
+			return Item.ResizeVertical ? IDC_SIZEWE : IDC_SIZENS;
+	}
+	return nullptr;
+}
+
 int PanelContent::ScrollbarAt(vec2 Point) const
 {
 	int Result = -1;
@@ -3146,6 +3164,7 @@ bool PanelContent::OnMouseDown(vec2 Point, int& DragNode, int& DragKind)
 		DragNode = Hit;
 		DragKind = 4;
 		DragLast = Point;
+		DragOvershoot = 0.f;
 		return true;
 	case UiNodeKind::Slider:
 		ClearFocus();
@@ -3246,6 +3265,9 @@ bool PanelContent::OnMouseDown(vec2 Point, int& DragNode, int& DragKind)
 
 void PanelContent::OnMouseMove(vec2 Point, int DragNode, int DragKind)
 {
+	ActiveDragNode = DragNode;
+	ActiveDragKind = DragKind;
+
 	for (UiNode& Item : Nodes)
 	{
 		if (Item.MenuOpen)
@@ -3284,6 +3306,27 @@ void PanelContent::OnMouseMove(vec2 Point, int DragNode, int DragKind)
 
 		if (Delta != 0.f && Item.OnResize)
 			Item.OnResize(Delta / (Scale > 0.f ? Scale : 1.f));
+
+		// Dragging the grip past the panel edge scrolls the enclosing viewport so the grip stays reachable.
+		// Only the growth of the distance beyond the edge scrolls, otherwise the accumulated overshoot
+		// would be added again on every move and the panel would race away.
+		for (int Ancestor = Item.Parent; Valid(Ancestor); Ancestor = Nodes[Ancestor].Parent)
+		{
+			UiNode& Viewport = Nodes[Ancestor];
+			if (!Viewport.Style.Scroll)
+				continue;
+
+			float Overshoot = 0.f;
+			if (Point.y > Viewport.Bounds.bottom)
+				Overshoot = Point.y - Viewport.Bounds.bottom;
+			else if (Point.y < Viewport.Bounds.top)
+				Overshoot = Point.y - Viewport.Bounds.top;
+
+			const float Step = std::clamp(Overshoot - DragOvershoot, -48.f, 48.f);
+			Viewport.Scroll = std::max(0.f, Viewport.Scroll + Step);
+			DragOvershoot = Overshoot;
+			break;
+		}
 	}
 	else if (DragKind == 5 && Item.Kind == UiNodeKind::TableList)
 	{
@@ -3325,6 +3368,9 @@ void PanelContent::OnMouseMove(vec2 Point, int DragNode, int DragKind)
 
 void PanelContent::OnMouseUp(vec2 Point)
 {
+	ActiveDragNode = -1;
+	ActiveDragKind = 0;
+	DragOvershoot = 0.f;
 	ResizeTableNode = -1;
 	ResizeTableColumn = -1;
 
@@ -4123,6 +4169,9 @@ void PanelContent::DrawShapesNode(int Node, const UiTheme& Theme, float ScaleVal
 		break;
 	case UiNodeKind::Button:
 	{
+		if (Item.Style.Flat)
+			break;
+
 		color Background = ResolvePaint(Item.Style.Background, Theme, UiColorRole::Header);
 
 		if (Item.Pressed)
@@ -4543,18 +4592,23 @@ void PanelContent::DrawShapesNode(int Node, const UiTheme& Theme, float ScaleVal
 	}
 	case UiNodeKind::DragHandle:
 	{
-		const float Hair = std::max(1.f, std::round(ScaleValue));
+		// Small centred bar: the node keeps its full strip as the hit area, but only the middle of the
+		// strip is painted, so the grip reads as a handle instead of a divider rule.
+		const float Thickness = std::max(2.f, std::round(2.f * ScaleValue));
+		const float Length = std::min(36.f * ScaleValue, Item.ResizeVertical ? Item.Bounds.height() : Item.Bounds.width());
 		const color ResizeTint = Hovered ? Theme.Accent : WithAlpha(Theme.Border, 0.65f);
 
 		if (Item.ResizeVertical)
 		{
 			const float X = std::round(Item.Bounds.center().x);
-			renderer::draw_filled_rect(rect(X - Hair * 0.5f, Item.Bounds.top, X + Hair * 0.5f, Item.Bounds.bottom), ResizeTint);
+			const float Top = std::round(Item.Bounds.center().y - Length * 0.5f);
+			renderer::draw_filled_rect(rect(X - Thickness * 0.5f, Top, X + Thickness * 0.5f, Top + Length), ResizeTint);
 		}
 		else
 		{
 			const float Y = std::round(Item.Bounds.center().y);
-			renderer::draw_filled_rect(rect(Item.Bounds.left, Y - Hair * 0.5f, Item.Bounds.right, Y + Hair * 0.5f), ResizeTint);
+			const float Left = std::round(Item.Bounds.center().x - Length * 0.5f);
+			renderer::draw_filled_rect(rect(Left, Y - Thickness * 0.5f, Left + Length, Y + Thickness * 0.5f), ResizeTint);
 		}
 		break;
 	}
@@ -4562,7 +4616,26 @@ void PanelContent::DrawShapesNode(int Node, const UiTheme& Theme, float ScaleVal
 		break;
 	}
 
-	if (Item.Paint)
+	if (Item.PaintHovered)
+	{
+		const auto Paint = Item.PaintHovered; // copy: the callback may add nodes
+		const bool IsHovered = Hovered;
+
+		if (!Occluded(Item.Bounds))
+		{
+			Paint(Item.Bounds, Theme, ScaleValue, IsHovered, Mouse);
+		}
+		else
+		{
+			for (const rect& Piece : VisiblePieces(Item.Bounds))
+			{
+				renderer::push_clip(Piece);
+				Paint(Item.Bounds, Theme, ScaleValue, IsHovered, Mouse);
+				renderer::pop_clip();
+			}
+		}
+	}
+	else if (Item.Paint)
 	{
 		const auto Paint = Item.Paint; // copy: the callback may add nodes
 
